@@ -42,8 +42,9 @@ async function withFetch(fake, fn) {
   globalThis.fetch = fake;
   try { return await fn(); } finally { globalThis.fetch = orig; }
 }
-async function call(path, env = ENV, { cookie, ip = '203.0.113.7', method = 'GET' } = {}) {
+async function call(path, env = ENV, { cookie, ip = '203.0.113.7', method = 'GET', token } = {}) {
   const headers = { 'cf-connecting-ip': ip };
+  if (token) headers['X-Turnstile-Token'] = token;
   if (cookie) headers.cookie = cookie;
   const resp = await worker.fetch(new Request('https://youtubejiexisite.pages.dev' + path, { method, headers }), env, { waitUntil() {} });
   const text = await resp.text();
@@ -77,7 +78,7 @@ test('turnstile: missing token -> 403 with Chinese error, siteverify not called,
 test('turnstile: siteverify success -> allowed, signed pass cookie issued, remoteip forwarded, secret not echoed', async () => {
   const f = fakeFetch(['tok-1']);
   await withFetch(f.fn, async () => {
-    const r = await call(PARSE + '&turnstile=tok-1');
+    const r = await call(PARSE, ENV, { token: 'tok-1' });
     assert.ok(reachedParse(r), r.text);
     assert.equal(f.calls.siteverify.length, 1);
     assert.deepEqual(f.calls.siteverify[0], { secret: SECRET, response: 'tok-1', remoteip: '203.0.113.7' });
@@ -95,7 +96,7 @@ test('turnstile: siteverify success -> allowed, signed pass cookie issued, remot
 test('turnstile: second parse needs a fresh token while download and merge reuse the pass', async () => {
   const f = fakeFetch(['tok-1']);
   await withFetch(f.fn, async () => {
-    const first = await call(PARSE + '&turnstile=tok-1');
+    const first = await call(PARSE, ENV, { token: 'tok-1' });
     const cookie = HUMAN_PASS_COOKIE + '=' + passOf(first.setCookie);
     const second = await call(PARSE, ENV, { cookie });
     assert.equal(second.body.code, 'HUMAN_REQUIRED');
@@ -115,13 +116,13 @@ test('turnstile: second parse needs a fresh token while download and merge reuse
 test('turnstile: second parse replaying the single-use token without a pass is rejected (widget must be reset)', async () => {
   const f = fakeFetch(['tok-1', 'tok-2']);
   await withFetch(f.fn, async () => {
-    assert.ok(reachedParse(await call(PARSE + '&turnstile=tok-1')));
-    const replay = await call(PARSE + '&turnstile=tok-1');
+    assert.ok(reachedParse(await call(PARSE, ENV, { token: 'tok-1' })));
+    const replay = await call(PARSE, ENV, { token: 'tok-1' });
     assert.equal(replay.resp.status, 403);
     assert.equal(replay.body.code, 'HUMAN_FAILED');
     assert.equal(replay.body.error, '人机验证未通过，请重试');
     // 重置组件后拿到的新 token 可以
-    assert.ok(reachedParse(await call(PARSE + '&turnstile=tok-2')));
+    assert.ok(reachedParse(await call(PARSE, ENV, { token: 'tok-2' })));
   });
 });
 
@@ -187,7 +188,7 @@ test('turnstile: pass close to expiry is renewed (sliding) but keeps the origina
 test('turnstile: siteverify failure -> 403 HUMAN_FAILED; unreachable/timeout/non-2xx -> 503 HUMAN_UNAVAILABLE', async () => {
   const bad = fakeFetch([]);
   await withFetch(bad.fn, async () => {
-    const r = await call(PARSE + '&turnstile=wrong');
+    const r = await call(PARSE, ENV, { token: 'wrong' });
     assert.equal(r.resp.status, 403);
     assert.equal(r.body.error, '人机验证未通过，请重试');
     assert.equal(r.setCookie, '');
@@ -196,7 +197,7 @@ test('turnstile: siteverify failure -> 403 HUMAN_FAILED; unreachable/timeout/non
   for (const opts of [{ throwOnVerify: true }, { timeoutOnVerify: true }, { verifyStatus: 502 }, { verifyStatus: 429 }]) {
     const down = fakeFetch(['tok'], opts);
     await withFetch(down.fn, async () => {
-      const r = await call(PARSE + '&turnstile=tok');
+      const r = await call(PARSE, ENV, { token: 'tok' });
       assert.equal(r.resp.status, 503, JSON.stringify(opts));
       assert.equal(r.body.code, 'HUMAN_UNAVAILABLE');
       assert.equal(r.body.error, '验证服务暂时连不上，请稍后再试');
@@ -206,7 +207,7 @@ test('turnstile: siteverify failure -> 403 HUMAN_FAILED; unreachable/timeout/non
   }
   const huge = fakeFetch();
   await withFetch(huge.fn, async () => {
-    const r = await call(PARSE + '&turnstile=' + 'x'.repeat(3000));
+    const r = await call(PARSE, ENV, { token: 'x'.repeat(3000) });
     assert.equal(r.resp.status, 403);
     assert.equal(huge.calls.siteverify.length, 0);
   });
@@ -280,35 +281,35 @@ test('index.html: widget sits right under 开始解析 and both parse and server
   const { html } = frontendHuman();
   assert.match(html, /id="parseBtn">开始解析<\/button>\n\s*<!--[^\n]*-->\n\s*<div id="tsParseWidget"/);
   assert.equal((html.match(/id="tsParseWidget"/g) || []).length, 1);
-  assert.match(html, /var hq = humanQuery\(\);\n\s*if \(hq === null\) \{ showError\(tsNeedMsg\(\)\); return; \}/);
+  assert.match(html, /var hq = humanToken\(\);\n\s*if \(hq === null\) \{ showError\(tsNeedMsg\(\)\); return; \}/);
   assert.match(html, /if \(hq === null\) \{ status\(tsNeedMsg\(\)\); return; \}/);
-  assert.match(html, /'\/api\/yt1080-start\?url=[^\n]+\+ hq, \{ method: 'POST' \}/);
+  assert.match(html, /'\/api\/yt1080-start\?url=[^\n]+headers: hq \? \{ 'X-Turnstile-Token': hq \}/);
   assert.match(html, /'expired-callback'/);
   assert.match(html, /language: 'zh-cn'/);
 });
 
-test('index.html: humanQuery / humanDone lifecycle (second parse works, rejection resets)', () => {
+test('index.html: humanToken / humanDone lifecycle (second parse works, rejection resets)', () => {
   const { ctx, run } = frontendHuman();
-  assert.equal(run('humanQuery()'), '', 'no site key -> no token needed');
+  assert.equal(run('humanToken()'), '', 'no site key -> no token needed');
   run('tsParseWidgetId = 1');
-  assert.equal(run('humanQuery()'), null, 'widget not solved yet');
+  assert.equal(run('humanToken()'), null, 'widget not solved yet');
   ctx.token = 'abc';
-  const q = run('humanQuery()');
-  assert.equal(q, '&turnstile=abc');
+  const q = run('humanToken()');
+  assert.equal(q, 'abc');
   // 服务器有通行证、没用这个 token（无 X-Human-Token: used）→ 不 reset，token 留着下次再带
-  assert.equal(run('humanDone("&turnstile=abc", { ok: true }, false)'), false);
+  assert.equal(run('humanDone("abc", { ok: true }, false)'), false);
   assert.equal(ctx.resets, 0, 'unused token is kept');
-  assert.equal(run('humanQuery()'), '&turnstile=abc', 'token is always sent while the widget has one');
-  assert.equal(run('humanDone("&turnstile=abc", { ok: true }, true)'), false);
+  assert.equal(run('humanToken()'), 'abc', 'token is always sent while the widget has one');
+  assert.equal(run('humanDone("abc", { ok: true }, true)'), false);
   assert.equal(ctx.resets, 1, 'used token is reset');
-  assert.equal(run('humanQuery()'), '', 'second parse rides on the pass');
+  assert.equal(run('humanToken()'), '', 'second parse rides on the pass');
   ctx.now += 26 * 60 * 1000;
-  assert.equal(run('humanQuery()'), null, 'local pass expired -> needs widget again');
+  assert.equal(run('humanToken()'), null, 'local pass expired -> needs widget again');
   ctx.now = 2000;
   run('tsPassUntil = 10 ** 12');
   assert.equal(run('humanDone("", { ok: false, code: "HUMAN_REQUIRED" })'), true);
   assert.equal(ctx.resets, 2);
-  assert.equal(run('humanQuery()'), null);
+  assert.equal(run('humanToken()'), null);
 });
 
 test('index.html: tsNeedMsg — rejected / load failed / plain need-verify', () => {
@@ -340,7 +341,7 @@ test('index.html: humanMsg distinguishes load failure / still loading / expired 
   assert.equal(run('humanMsg({ code: "HUMAN_FAILED", error: "人机验证未通过，请重试" })'), '人机验证未通过，请重试');
   // HUMAN_UNAVAILABLE 也算拒绝 → 重置组件
   run('resets = 0');
-  assert.equal(run('humanDone("&turnstile=x", { ok: false, code: "HUMAN_UNAVAILABLE" }, false)'), true);
+  assert.equal(run('humanDone("x", { ok: false, code: "HUMAN_UNAVAILABLE" }, false)'), true);
   assert.equal(run('resets'), 1);
 });
 
@@ -418,7 +419,7 @@ test('turnstile: valid pass + token, far from cap -> siteverify NOT called, toke
   const pass = await signHumanPass(SECRET, now, now - 60 * 60); // 首次验证 1 小时前，离封顶还有 1 小时
   const f = fakeFetch(['tok-keep']);
   await withFetch(f.fn, async () => {
-    const r = await call('/api/human-pass?turnstile=tok-keep', ENV, { cookie: HUMAN_PASS_COOKIE + '=' + pass.value });
+    const r = await call('/api/human-pass', ENV, { token: 'tok-keep', cookie: HUMAN_PASS_COOKIE + '=' + pass.value });
     assert.equal(r.resp.status, 200, r.text);
     assert.equal(f.calls.siteverify.length, 0);
     assert.equal(r.setCookie, '');
@@ -444,7 +445,7 @@ test('turnstile: valid pass near 2h cap + fresh token -> siteverify once, brand-
     assert.equal(plain.resp.status, 200);
     assert.equal(f.calls.siteverify.length, 0);
     // 带 token：真验一次，换全新通行证
-    const r = await call('/api/human-pass?turnstile=tok-new', ENV, { cookie: HUMAN_PASS_COOKIE + '=' + pass.value });
+    const r = await call('/api/human-pass', ENV, { token: 'tok-new', cookie: HUMAN_PASS_COOKIE + '=' + pass.value });
     assert.equal(r.resp.status, 200, r.text);
     assert.equal(f.calls.siteverify.length, 1);
     assert.equal(r.resp.headers.get('x-human-token'), 'used');
@@ -463,7 +464,7 @@ test('turnstile: near cap with a bad token or siteverify down -> old pass still 
   for (const opts of [{}, { throwOnVerify: true }]) {
     const f = fakeFetch([], opts);
     await withFetch(f.fn, async () => {
-      const r = await call('/api/human-pass?turnstile=bad', ENV, { cookie: HUMAN_PASS_COOKIE + '=' + pass.value });
+      const r = await call('/api/human-pass', ENV, { token: 'bad', cookie: HUMAN_PASS_COOKIE + '=' + pass.value });
       assert.equal(r.resp.status, 200, r.text);
       assert.equal(f.calls.siteverify.length, 1);
       assert.equal(r.resp.headers.get('x-human-token'), 'used');

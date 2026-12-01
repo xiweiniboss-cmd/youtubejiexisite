@@ -7,7 +7,7 @@
 // 人机验证：TURNSTILE_SITE_KEY（公开）+ TURNSTILE_SECRET_KEY（保密），各站共用同一套
 //   配了 TURNSTILE_SECRET_KEY 才校验（不配 = 跳过，并在日志里打一次警告）。
 //   受保护：/api/parse /api/yt-hd /api/ytdl /api/yt1080-start /api/yt-direct。
-//   前端带 ?turnstile=<token> 时 Worker 调 siteverify，通过后下发 5 分钟的签名通行证 Cookie yt_hp
+//   前端带 X-Turnstile-Token 请求头 时 Worker 调 siteverify，通过后下发 5 分钟的签名通行证 Cookie yt_hp
 //   （HMAC-SHA256，密钥由 TURNSTILE_SECRET_KEY 派生，不需要新变量），之后的解析 / 高清 / 下载 / 合并凭 Cookie 放行。
 //   /api/yt1080-status、/api/yt1080-file 只认已有任务 id（任务只能经受保护的 yt1080-start 创建），不拦，
 //   这样「合并历史（保留 1 小时）」里的成品在通行证过期后也能下载；任务 id 必须是 6–64 位 [A-Za-z0-9_-]，否则 400 不转发。
@@ -538,7 +538,8 @@ export async function checkHuman(request, env) {
   // 每次解析都验证新 token；下载和续传仍可复用通行证。
   const pass = reqUrl.pathname === '/api/parse' ? null :
     await verifyHumanPass(readCookie(request, HUMAN_PASS_COOKIE), secret, now);
-  const token = reqUrl.searchParams.get('turnstile') || '';
+  const token = request.headers.get('X-Turnstile-Token') || '';
+  if (!token && reqUrl.searchParams.has('turnstile')) return { response: humanDenied('HUMAN_REQUIRED', '请刷新页面后重新完成人机验证') };
   if (pass) {
     const cap = pass.first + HUMAN_PASS_MAX_AGE_SECS;
     // 快到 2 小时封顶又带了新 token：真验一次，通过就换全新通行证；没通过 / 验证服务连不上时旧通行证仍有效，照常放行

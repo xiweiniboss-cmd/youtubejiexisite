@@ -9,7 +9,8 @@ test('expired offscreen widget is reset once, revealed, and redeemed only via hu
   assert.match(x.elements.tsParseState.textContent,/自动继续/);
   assert.equal(x.calls.length,1,'no protected request before visitor solves');
   await x.solve();await p;
-  assert.equal(x.calls[1].url,'/api/human-pass?turnstile=fresh-token');
+  assert.equal(x.calls[1].url,'/api/human-pass');
+  assert.equal(x.calls[1].init.headers['X-Turnstile-Token'],'fresh-token');
   assert.equal(x.calls[1].init.credentials,'same-origin');
   assert.equal(x.resets,2,'only the expired widget and the consumed one-time token reset');
   assert.ok(x.run('tsPassUntil > Date.now()'));
@@ -20,7 +21,8 @@ test('valid local pass and fresh token do not reset or scroll a working widget',
     const x=humanUI();await x.init();
     if(fresh)x.setToken('unused');else x.run('tsPassUntil = Date.now() + 60000');
     await x.ctx.ensureHumanPass();assert.equal(x.resets,0);assert.equal(x.scrolls,0);
-    assert.equal(x.calls.at(-1).url,fresh?'/api/human-pass?turnstile=unused':'/api/human-pass');
+    assert.equal(x.calls.at(-1).url,'/api/human-pass');
+    assert.equal(x.calls.at(-1).init.headers['X-Turnstile-Token'],fresh?'unused':undefined);
   }
 });
 

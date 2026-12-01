@@ -920,12 +920,12 @@ var deviceId = (function(){
     if (tsParseWidgetId === null) return false;
     try { turnstile.reset(tsParseWidgetId); return true; } catch(e){ return false; }
   }
-  // 返回要拼到接口地址后的参数：'' = 不带 token（未配置 / 组件没出来 / 通行证有效），null = 还没完成验证
-  function humanQuery(){
+  // 返回待提交的验证令牌：'' = 不带 token（未配置 / 组件没出来 / 通行证有效），null = 还没完成验证
+  function humanToken(){
     if (tsParseWidgetId === null) return '';
     var t = '';
     try { t = turnstile.getResponse(tsParseWidgetId) || ''; } catch(e){}
-    if (t) return '&turnstile=' + encodeURIComponent(t);
+    if (t) return t;
     return Date.now() < tsPassUntil ? '' : null;
   }
   // 请求结束后调用：used = 响应头 X-Human-Token: used（服务器这次真用掉了 token，一次性的，要 reset 拿新的）
@@ -940,12 +940,12 @@ var deviceId = (function(){
   function ensureHumanPass(){
     if(_humanPassPending) return _humanPassPending;
     var attempt=humanReady().then(function(){
-      var q = humanQuery();
+      var q = humanToken();
       if (q === null) throw new Error(tsNeedMsg());
       var controller=new AbortController();
       var message='验证通行证请求超时，请检查网络后再点继续；已下载部分保留，不要刷新页面';
       // 截止点覆盖 fetch 和读取 body；即使浏览器忽略 abort，迟到响应也不能续传。
-      var request=fetch('/api/human-pass' + (q ? '?' + q.slice(1) : ''), {credentials:'same-origin',signal:controller.signal}).then(function(r){
+      var request=fetch('/api/human-pass', {headers: q ? {'X-Turnstile-Token':q} : {}, credentials:'same-origin',signal:controller.signal}).then(function(r){
         return r.json().then(function(j){ return {response:r,body:j}; });
       });
       return tsBounded(request,30000,message).then(function(result){
@@ -1062,7 +1062,7 @@ var deviceId = (function(){
         if(initialized){
           if(tsState === 'off') return finish();
           if(tsState === 'rejected' || tsState === 'failed') return finish(new Error(tsNeedMsg()));
-          if(tsParseWidgetId !== null && humanQuery() !== null){ tsSetState('ready'); return finish(); }
+          if(tsParseWidgetId !== null && humanToken() !== null){ tsSetState('ready'); return finish(); }
         }
         timer=setTimeout(poll,300);
       }
@@ -1072,7 +1072,7 @@ var deviceId = (function(){
         initialized=true;
         if(tsState === 'off'){ clearTimeout(timer); poll(); return; }
         if(tsParseWidgetId === null){ tsSetState('failed',true); return; }
-        if(humanQuery() === null || tsState === 'failed' || tsState === 'rejected'){
+        if(humanToken() === null || tsState === 'failed' || tsState === 'rejected'){
           if(hadWidget){
             tsSetState('loading',true);
             if(!resetParseTs()) return finish(new Error('人机验证组件重试失败，请检查网络后再点继续；不要刷新页面'));
@@ -1297,15 +1297,16 @@ var deviceId = (function(){
     hideError();
     resultBox.style.display = 'none';
     if(!text){ showError('请先粘贴 YouTube 分享链接'); return; }
-    var hq = humanQuery();
+    var hq = humanToken();
     if (hq === null) { showError(tsNeedMsg()); return; }
     setParseBtn('解析中…', true);
     loading.style.display = 'block';
     var apiUrl = '/api/parse?url=' + encodeURIComponent(text);
     if (deviceId) apiUrl += '&deviceId=' + encodeURIComponent(deviceId);
-    apiUrl += hq;
+    var headers = jxParseHeaders();
+    if (hq) headers['X-Turnstile-Token'] = hq;
     var hUsed = false;
-    fetch(apiUrl, { headers: jxParseHeaders() })
+    fetch(apiUrl, { headers: headers })
       .then(function(r){ hUsed = r.headers.get('X-Human-Token') === 'used'; return r.text().then(function(t){
         var ct = r.headers.get('content-type') || '';
         if(!/json/i.test(ct)) throw new Error('服务异常（HTTP ' + r.status + '），请稍后重试');
@@ -1494,11 +1495,11 @@ var deviceId = (function(){
       setMergeStatus(html);
       if (onStatus) onStatus(html);
     }
-    var hq = humanQuery();
+    var hq = humanToken();
     if (hq === null) { status(tsNeedMsg()); return; }
     setMergeBtn('正在提交合并任务…', true);
     status('已提交，服务器正在解析 ' + label + '…请不要关闭页面，约几分钟。');
-    fetch('/api/yt1080-start?url=' + encodeURIComponent(ytUrl) + '&quality=' + encodeURIComponent(quality) + '&mode=' + encodeURIComponent(mode) + hq, { method: 'POST' })
+    fetch('/api/yt1080-start?url=' + encodeURIComponent(ytUrl) + '&quality=' + encodeURIComponent(quality) + '&mode=' + encodeURIComponent(mode), { method: 'POST', headers: hq ? { 'X-Turnstile-Token': hq } : {} })
       .then(function(r){ return r.text().then(function(t){ var j; try { j = JSON.parse(t); } catch(e){ if (hq) { resetParseTs(); hq = ''; } throw new Error('服务器返回异常（HTTP ' + r.status + '），请稍后重试'); } return { status: r.status, body: j, used: r.headers.get('X-Human-Token') === 'used' }; }); })
       .then(function(res){
         var j = res.body || {};
