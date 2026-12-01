@@ -44,7 +44,7 @@ test('cooldown keys isolate site, IPv4 and IPv6 /64; old-day limit does not leak
 }));
 test('actual feedback route refuses cross-midnight write until 600 seconds',async()=>clock(async set=>{
  const e={PARSE_DB:sqliteD1(),TURNSTILE_SECRET_KEY:'mock'},records=new Map();e.FEEDBACK_KV={put:async(k,v)=>records.set(k,v)};
- const old=globalThis.fetch;globalThis.fetch=async()=>Response.json({success:true});
+ const old=globalThis.fetch;globalThis.fetch=async()=>Response.json({success:true, hostname:'youtubejiexisite.pages.dev'});
  const request=()=>new Request('https://youtubejiexisite.pages.dev/api/feedback',{method:'POST',headers:{'cf-connecting-ip':ip,'Content-Type':'application/json'},body:JSON.stringify({message:'midnight regression',tsToken:'mock'})});
  try{
   assert.equal((await worker.fetch(request(),e)).status,200);set(before+2000);

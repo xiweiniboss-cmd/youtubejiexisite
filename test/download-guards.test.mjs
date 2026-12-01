@@ -106,7 +106,7 @@ test('frontend: successful re-verification renews pass without charging parse; r
 });
 test('human-pass endpoint: expired cookie requires fresh verification, refresh alone never consumes parser quota',async()=>{
  const e={TURNSTILE_SECRET_KEY:'test-secret',TURNSTILE_SITE_KEY:'pub',PARSE_DB:sqliteD1()};let verify=0;
- await fakeFetch(async(u)=>{assert.match(String(u),/turnstile\/v0\/siteverify/);verify++;return new Response('{"success":true}')},async()=>{
+ await fakeFetch(async(u)=>{assert.match(String(u),/turnstile\/v0\/siteverify/);verify++;return Response.json({success:true, hostname:'youtubejiexisite.pages.dev'})},async()=>{
   let r=await worker.fetch(req(undefined,'/api/human-pass',{headers:{cookie:'yt_hp=expired'}}),e);assert.equal(r.status,403);
   r=await worker.fetch(req(undefined,'/api/human-pass?turnstile=fresh',{headers:{cookie:'yt_hp=expired'}}),e);assert.equal(r.status,200);assert.match(r.headers.get('set-cookie'),/Max-Age=300/);assert.equal(verify,1);
   assert.equal(e.PARSE_DB.db.prepare('SELECT COUNT(*) AS c FROM rate_counter').get().c,0);

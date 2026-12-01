@@ -53,8 +53,8 @@ async function call(path, env = ENV, { cookie, ip = '203.0.113.7', method = 'GET
 }
 const passOf = (setCookie) => (new RegExp(HUMAN_PASS_COOKIE + '=([^;]+)').exec(setCookie) || [])[1] || '';
 const PARSE = '/api/parse?url=' + encodeURIComponent('https://youtu.be/dQw4w9WgXcQ');
-// 不配 REDFOX_API_KEY 时 parse 会回「未配置 RedFoxHub API Key」500 —— 用它判断「已经过了门禁、进了解析逻辑」
-const reachedParse = (r) => r.resp.status === 500 && /RedFoxHub/.test(r.body.error);
+// 不配 REDFOX_API_KEY 时 parse 会回服务不可用 503 —— 用它判断「已经过了门禁、进了解析逻辑」
+const reachedParse = (r) => r.resp.status === 503 && /解析服务暂不可用/.test(r.body.error);
 
 test('turnstile: gated path list is exactly the parse entry points', () => {
   assert.deepEqual([...HUMAN_PATHS].sort(), ['/api/human-pass', '/api/parse', '/api/yt-direct', '/api/yt-hd', '/api/yt1080-start', '/api/ytdl']);

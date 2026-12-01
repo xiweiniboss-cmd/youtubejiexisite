@@ -85,8 +85,8 @@ const RL_COOLDOWN_SECS = 60;
 const RL_DAILY_LIMIT = 20;
 const PARSE_COOLDOWN_SECS = 0; // YouTube 解析不设间隔（2026-11-19 博士要求）；反馈仍走自己的 600 秒
 const RL_TIMEOUT_MS = 2000;
-function rlDate() {
-  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+function rlDate(now = Date.now()) {
+  return new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
 }
 function rlWithTimeout(p, ms) {
   let t;
@@ -94,11 +94,13 @@ function rlWithTimeout(p, ms) {
 }
 const RL_BUSY = { ok: false, status: 503, msg: '服务繁忙，请稍后再试' };
 function rlDeny(now, last, used, limit = RL_DAILY_LIMIT, cooldownSecs = RL_COOLDOWN_SECS) {
+  const reset = Math.ceil((86400000 - ((now + 8 * 3600000) % 86400000)) / 1000);
+  const cooldown = Math.max(0, Math.ceil((last + cooldownSecs * 1000 - now) / 1000));
+  if (used >= limit) return { ok: false, status: 429, retryAfter: Math.max(reset, cooldown), msg: '今日解析次数已用完（' + limit + ' 次），明天再来吧' };
   if (cooldownSecs > 0 && last && now - last < cooldownSecs * 1000) {
-    const wait = Math.ceil((cooldownSecs * 1000 - (now - last)) / 1000);
-    return { ok: false, status: 429, msg: '解析太频繁，请 ' + wait + ' 秒后再试' };
+    const wait = cooldown;
+    return { ok: false, status: 429, retryAfter: wait, msg: '解析太频繁，请 ' + wait + ' 秒后再试' };
   }
-  if (used >= limit) return { ok: false, status: 429, msg: '今日解析次数已用完（' + limit + ' 次），明天再来吧' };
   return null;
 }
 async function rateTake(env, site, rawIp, limit = RL_DAILY_LIMIT, cooldownSecs = RL_COOLDOWN_SECS) {
@@ -122,7 +124,7 @@ async function rateTake(env, site, rawIp, limit = RL_DAILY_LIMIT, cooldownSecs =
       const cur = await rlWithTimeout(db.prepare(
         'SELECT (SELECT n FROM rate_counter WHERE k = ?) AS n, MAX(last) AS last FROM rate_counter WHERE k >= ? AND k < ?'
       ).bind(k, prefix, upper).first(), RL_TIMEOUT_MS);
-      return rlDeny(now, Number(cur && cur.last) || 0, Number(cur && cur.n) || 0, limit, cooldownSecs) || { ok: false, status: 429, msg: '解析太频繁，请稍后再试' };
+      return rlDeny(now, Number(cur && cur.last) || 0, Number(cur && cur.n) || 0, limit, cooldownSecs) || { ok: false, status: 429, retryAfter: 1, msg: '解析太频繁，请稍后再试' };
     } catch (e) { return RL_BUSY; } // D1 挂了 / 超时：拒绝，不退回 KV
   }
   return RL_BUSY; // Missing D1 is a configuration failure, including public previews.
@@ -181,7 +183,7 @@ async function ytExtraTake(request, env, kind, vid) {
   try { if (await ytTicketUse(env, kind, ip, vid)) return { ok: true }; }
   catch { return RL_BUSY; }
   const rl = await rateTake(env, 'youtube_hd', ip, YT_EXTRA_DAILY_LIMIT, 0);
-  if (!rl.ok && rl.status === 429) return { ok: false, status: 429, msg: '今日高清获取次数已用完（' + YT_EXTRA_DAILY_LIMIT + ' 次），明天再来吧' };
+  if (!rl.ok && rl.status === 429) return { ...rl, msg: '今日高清获取次数已用完（' + YT_EXTRA_DAILY_LIMIT + ' 次），明天再来吧' };
   return rl;
 }
 // ================= 小票 end =================
@@ -388,14 +390,14 @@ function json(data, status = 200) {
 
 // Cloudflare Turnstile 人机验证：secret 配了才校验，不配则跳过（向后兼容）
 // 返回 'ok' | 'fail'（token 无效 / 过期 / 重复）| 'unavailable'（siteverify 连不上、超时、非 2xx、回的不是 JSON）
-async function verifyTurnstileResult(token, secret, ip) {
+async function verifyTurnstileResult(token, secret, request) {
   if (typeof token !== 'string' || !token || token.length > 2048) return 'fail';
   let resp;
   try {
     resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ secret, response: token, remoteip: ip || '' }),
+      body: new URLSearchParams({ secret, response: token, remoteip: request.headers.get('cf-connecting-ip') || '' }),
       signal: AbortSignal.timeout(10000),
     });
   } catch {
@@ -404,14 +406,14 @@ async function verifyTurnstileResult(token, secret, ip) {
   if (!resp.ok) return 'unavailable';
   try {
     const j = await resp.json();
-    return j && j.success === true ? 'ok' : 'fail';
+    return j?.success === true && j.hostname === new URL(request.url).hostname ? 'ok' : 'fail';
   } catch {
     return 'unavailable';
   }
 }
-async function verifyTurnstile(token, secret, ip) {
+async function verifyTurnstile(token, secret, request) {
   try {
-    return (await verifyTurnstileResult(token, secret, ip)) === 'ok';
+    return (await verifyTurnstileResult(token, secret, request)) === 'ok';
   } catch {
     return false;
   }
@@ -537,12 +539,11 @@ export async function checkHuman(request, env) {
   const pass = reqUrl.pathname === '/api/parse' ? null :
     await verifyHumanPass(readCookie(request, HUMAN_PASS_COOKIE), secret, now);
   const token = reqUrl.searchParams.get('turnstile') || '';
-  const ip = request.headers.get('cf-connecting-ip');
   if (pass) {
     const cap = pass.first + HUMAN_PASS_MAX_AGE_SECS;
     // 快到 2 小时封顶又带了新 token：真验一次，通过就换全新通行证；没通过 / 验证服务连不上时旧通行证仍有效，照常放行
     if (token && cap - now < HUMAN_PASS_REFRESH_NEAR_CAP_SECS) {
-      const r = await verifyTurnstileResult(token, secret, ip);
+      const r = await verifyTurnstileResult(token, secret, request);
       if (r === 'ok') {
         const fresh = await signHumanPass(secret, now, now);
         return { setCookie: humanPassCookie(fresh.value, fresh.exp, now), tokenUsed: true };
@@ -561,7 +562,7 @@ export async function checkHuman(request, env) {
     return { setCookie: '', tokenUsed: false };
   }
   if (!token) return { response: humanDenied('HUMAN_REQUIRED', HUMAN_MSG_REQUIRED) };
-  const r = await verifyTurnstileResult(token, secret, ip);
+  const r = await verifyTurnstileResult(token, secret, request);
   if (r === 'unavailable') return { response: humanDenied('HUMAN_UNAVAILABLE', HUMAN_MSG_UNAVAILABLE, 503) };
   if (r !== 'ok') return { response: humanDenied('HUMAN_FAILED', HUMAN_MSG_FAILED) };
   const fresh = await signHumanPass(secret, now, now);
@@ -728,15 +729,7 @@ async function parseYoutubeViaRedFox(shareText, apiKey, debug) {
 // ---------- 解析 ----------
 async function handleParse(request, env) {
   const apiKey = (env.REDFOX_API_KEY || '').trim();
-  if (!apiKey)
-    return json(
-      {
-        ok: false,
-        error:
-          '未配置 RedFoxHub API Key：请去 redfox.hk 注册并在控制台「API密钥」创建一个 key（可与小红书/TikTok/抖音站复用同一个），然后在 Cloudflare Pages → Settings → Environment variables 添加 REDFOX_API_KEY（重新部署后生效）',
-      },
-      500
-    );
+  if (!apiKey) return json({ ok: false, error: '解析服务暂不可用，请稍后重试' }, 503);
   const reqUrl = new URL(request.url);
   const shareText = reqUrl.searchParams.get('url') || '';
   if (!shareText.trim()) return json({ ok: false, error: '请先粘贴 YouTube 分享链接' }, 400);
@@ -752,7 +745,11 @@ async function handleParse(request, env) {
   const parseIp = request.headers.get('cf-connecting-ip') || '';
   const deviceId = new URL(request.url).searchParams.get('deviceId') || '';
   const rl = await rateTake(env, 'youtube', parseIp, RL_DAILY_LIMIT, PARSE_COOLDOWN_SECS);
-  if (!rl.ok) return json({ ok: false, error: rl.msg }, rl.status);
+  if (!rl.ok) {
+    const response = json({ ok: false, error: rl.msg }, rl.status);
+    if (rl.retryAfter) response.headers.set('Retry-After', String(rl.retryAfter));
+    return response;
+  }
 
   plPass(request); // 人机验证（入口 checkHuman）+ 冷却 + 每日次数都过了：这次解析才记进 D1 parse_log
   try {
@@ -802,7 +799,7 @@ async function handleParse(request, env) {
     if (!(await ytTicketIssue(env, parseIp, result && result.videoId))) return json({ok:false,error:RL_BUSY.msg},503);
     return json({ ok: true, ...result });
   } catch (e) {
-    const body = { ok: false, error: e.message || '解析失败' };
+    const body = { ok: false, error: debug ? e.message : '解析失败，请检查分享链接或稍后重试' };
     if (debug && e.debug) body.debug = e.debug;
     return json(body, 502);
   }
@@ -1235,7 +1232,7 @@ async function handleFeedbackSubmitUnchecked(request, env, originalRequest) {
   if (!tsSecret && !turnstileDisabled(env)) return json({ok:false,error:'人机验证未配置，暂停反馈'},503);
   if (tsSecret) {
     if (!tsToken) return json({ ok: false, error: '请先完成人机验证' }, 400);
-    const tsOk = await verifyTurnstile(tsToken, tsSecret, request.headers.get('cf-connecting-ip') || '');
+    const tsOk = await verifyTurnstile(tsToken, tsSecret, request);
     if (!tsOk) return json({ ok: false, error: '人机验证未通过，请重试' }, 403);
   }
 
@@ -2201,7 +2198,11 @@ async function handleYtHd(request, env) {
   if (!m) return json({ ok: false, error: '没找到视频 ID' }, 400);
   const vid = m[1];
   const xrl = await ytExtraTake(request, env, 'hd', vid);
-  if (!xrl.ok) return json({ ok: false, code: 'RATE_LIMITED', error: xrl.msg }, xrl.status);
+  if (!xrl.ok) {
+    const response = json({ ok: false, code: 'RATE_LIMITED', error: xrl.msg }, xrl.status);
+    if (xrl.retryAfter) response.headers.set('Retry-After', String(xrl.retryAfter));
+    return response;
+  }
   const auth = await ytAuthFromEnv(env);
   const tried = [];
   const state = {
@@ -3229,7 +3230,11 @@ async function handleYtDirect(request, env) {
   if (!m) return json({ ok: false, error: '请先粘贴 YouTube 分享链接' }, 400);
   const vid = m[1];
   const xrl = await ytExtraTake(request, env, 'direct', vid);
-  if (!xrl.ok) return json({ ok: false, code: 'RATE_LIMITED', error: xrl.msg }, xrl.status);
+  if (!xrl.ok) {
+    const response = json({ ok: false, code: 'RATE_LIMITED', error: xrl.msg }, xrl.status);
+    if (xrl.retryAfter) response.headers.set('Retry-After', String(xrl.retryAfter));
+    return response;
+  }
   const results = [];
   // Method 1: InnerTube WEB client
   try {
