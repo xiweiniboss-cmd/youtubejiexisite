@@ -17,7 +17,8 @@ test('300010 ends current attempt; late callback cannot revive it; next explicit
   old['error-callback']('300010');old.callback('late');
   assert.notEqual(x.ctx.tsState,'rejected','retired widget cannot poison fresh challenge');
   await x.solve('new-token');await retry;
-  assert.equal(passCalls(x).length,1);assert.match(passCalls(x)[0].url,/new-token/);
+  assert.equal(passCalls(x).length,1);assert.equal(passCalls(x)[0].url,'/api/human-pass');
+  assert.equal(passCalls(x)[0].init.headers['X-Turnstile-Token'],'new-token');
 });
 
 test('hidden-tab timer delay cannot accept a token after the challenge deadline',async()=>{

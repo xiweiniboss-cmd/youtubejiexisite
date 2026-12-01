@@ -12,14 +12,17 @@ test('域名验证先于配额检查，日限额响应给出剩余等待时间',
   const ip = '203.0.113.22';
   const url = new URL('/api/parse', 'https://' + hostname);
   url.searchParams.set('url', 'https://youtu.be/dQw4w9WgXcQ');
-  url.searchParams.set('turnstile', 'test');
-  const request = new Request(url, { headers: { 'cf-connecting-ip': ip } });
-  const parse = () => worker.fetch(request, env, { waitUntil() {} });
+  const request = new Request(url, { headers: { 'cf-connecting-ip': ip, 'X-Turnstile-Token': 'test' } });
+  const parse = (requestToSend = request) => worker.fetch(requestToSend, env, { waitUntil() {} });
   let verifiedHost = 'other.example';
   t.mock.method(globalThis, 'fetch', async (endpoint) => {
     assert.equal(String(endpoint), 'https://challenges.cloudflare.com/turnstile/v0/siteverify');
     return Response.json({ success: true, hostname: verifiedHost });
   });
+  const legacyUrl = new URL(url);
+  legacyUrl.searchParams.set('turnstile', 'legacy');
+  const legacy = await parse(new Request(legacyUrl, { headers: { 'cf-connecting-ip': ip } }));
+  assert.equal(legacy.status, 403);
   assert.equal((await parse()).status, 403);
   assert.equal(db.db.prepare('SELECT count(*) AS n FROM rate_counter').get().n, 0);
   verifiedHost = hostname;

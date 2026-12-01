@@ -90,25 +90,25 @@ test('merge: D1 timeouts reject, clock-hour/day boundaries and cross-midnight co
 test('frontend: stale 25min grace is removed; download/merge reverify without parsing again',()=>{
  const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');assert.doesNotMatch(html,/TS_PASS_MS\s*=\s*25|30 分钟/);
  assert.match(html,/TS_PASS_MS = 4 \* 60 \* 1000/);assert.match(html,/ensureHumanPass\(\)\.then/);assert.match(html,/fetch\('\/api\/human-pass'/);
- const code=html.match(/function humanQuery\(\)[\s\S]*?(?=  \/\/ HUMAN_)/)[0];
+ const code=html.match(/function humanToken\(\)[\s\S]*?(?=  \/\/ HUMAN_)/)[0];
  const box={Date,tsParseWidgetId:1,tsToken:'',tsPassUntil:Date.now()-60000,tsMissing:false,tsUnavailable:false,tsLoadFailed:false,turnstile:{reset(){},getResponse(){return ''}},document:{getElementById(){return null}}};
- vm.createContext(box);vm.runInContext(code,box);assert.equal(box.humanQuery(),null,'idle 6min needs fresh verification');
+ vm.createContext(box);vm.runInContext(code,box);assert.equal(box.humanToken(),null,'idle 6min needs fresh verification');
 });
 test('frontend: successful re-verification renews pass without charging parse; rejected pass resets and surfaces prompt',async()=>{
  const html=readFileSync(new URL('../index.html',import.meta.url),'utf8'),code=html.match(/  function ensureHumanPass\(\)[\s\S]*?(?=  \/\/ HUMAN_)/)[0];
  let urls=[],done=0,deny=false;
- const box={Promise,Error,AbortController,setTimeout,clearTimeout,Date,_humanPassPending:null,humanReady:async()=>{},humanQuery:()=> '&turnstile=new%20token',tsNeedMsg:()=> '请先验证',
-  humanDone(q,j,used){done++;assert.equal(q,'&turnstile=new%20token');assert.equal(used,!deny);return !!j.code},humanMsg:()=> '验证已过期',
-  fetch:async url=>{urls.push(url);return{ok:!deny,headers:{get:()=>deny?null:'used'},json:async()=>deny?{code:'HUMAN_REQUIRED'}:{ok:true}}}};
+ const box={Promise,Error,AbortController,setTimeout,clearTimeout,Date,_humanPassPending:null,humanReady:async()=>{},humanToken:()=> 'new-token',tsNeedMsg:()=> '请先验证',
+  humanDone(q,j,used){done++;assert.equal(q,'new-token');assert.equal(used,!deny);return !!j.code},humanMsg:()=> '验证已过期',
+  fetch:async (url,init)=>{assert.equal(init.headers['X-Turnstile-Token'],'new-token');urls.push(url);return{ok:!deny,headers:{get:()=>deny?null:'used'},json:async()=>deny?{code:'HUMAN_REQUIRED'}:{ok:true}}}};
  vm.createContext(box);vm.runInContext(html.slice(html.indexOf('  function tsBounded'),html.indexOf('  var _tsScriptPromise'))+code,box);await box.ensureHumanPass();
- assert.deepEqual(urls,['/api/human-pass?turnstile=new%20token']);assert.equal(done,1);
+ assert.deepEqual(urls,['/api/human-pass']);assert.equal(done,1);
  deny=true;await assert.rejects(box.ensureHumanPass(),/验证已过期/);assert.equal(done,2);assert.ok(urls.every(x=>!x.includes('/api/parse')));
 });
 test('human-pass endpoint: expired cookie requires fresh verification, refresh alone never consumes parser quota',async()=>{
  const e={TURNSTILE_SECRET_KEY:'test-secret',TURNSTILE_SITE_KEY:'pub',PARSE_DB:sqliteD1()};let verify=0;
  await fakeFetch(async(u)=>{assert.match(String(u),/turnstile\/v0\/siteverify/);verify++;return Response.json({success:true, hostname:'youtubejiexisite.pages.dev'})},async()=>{
   let r=await worker.fetch(req(undefined,'/api/human-pass',{headers:{cookie:'yt_hp=expired'}}),e);assert.equal(r.status,403);
-  r=await worker.fetch(req(undefined,'/api/human-pass?turnstile=fresh',{headers:{cookie:'yt_hp=expired'}}),e);assert.equal(r.status,200);assert.match(r.headers.get('set-cookie'),/Max-Age=300/);assert.equal(verify,1);
+  r=await worker.fetch(req(undefined,'/api/human-pass',{headers:{cookie:'yt_hp=expired','X-Turnstile-Token':'fresh'}}),e);assert.equal(r.status,200);assert.match(r.headers.get('set-cookie'),/Max-Age=300/);assert.equal(verify,1);
   assert.equal(e.PARSE_DB.db.prepare('SELECT COUNT(*) AS c FROM rate_counter').get().c,0);
  });
 });
