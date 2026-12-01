@@ -114,7 +114,7 @@ function feedbackEnv(){const e=env(),records=new Map();e.FEEDBACK_KV={get:async 
 const feedback=(body='{"message":"test","tsToken":"distinct-mocked-valid"}',ip='203.0.113.8')=>req('/api/feedback',ip,{'Content-Type':'application/json'},{method:'POST',body});
 test('feedback: concurrent valid submissions create one record, sequential retry is atomically cooled down',async()=>{
  const {e,records}=feedbackEnv();
- await mocked(async()=>Response.json({success:true}),async()=>{
+ await mocked(async()=>Response.json({success:true, hostname:'youtubejiexisite.pages.dev'}),async()=>{
   const rs=await Promise.all(Array.from({length:12},()=>worker.fetch(feedback(),e)));
   assert.equal(rs.filter(r=>r.status===200).length,1);assert.equal(rs.filter(r=>r.status===429).length,11);
   assert.equal([...records.keys()].filter(k=>k.startsWith('fb_')).length,1);
@@ -124,7 +124,7 @@ test('feedback: concurrent valid submissions create one record, sequential retry
 
 test('feedback: content-length and streamed body caps enforce before token verification/storage, absent IP/D1 fail closed',async()=>{
  const {e,records}=feedbackEnv();let verifies=0;
- await mocked(async()=>{verifies++;return Response.json({success:true})},async()=>{
+ await mocked(async()=>{verifies++;return Response.json({success:true, hostname:'youtubejiexisite.pages.dev'})},async()=>{
   assert.equal((await worker.fetch(req('/api/feedback',undefined,{'Content-Type':'multipart/form-data; boundary=x','Content-Length':String(FEEDBACK_BODY_MAX+1)},{method:'POST',body:'x'}),e)).status,413);
   const body=new ReadableStream({start(c){c.enqueue(new Uint8Array(16385));c.close();}});
   const r=req('/api/feedback','203.0.113.9',{'Content-Type':'application/json'},{method:'POST',body,duplex:'half'});
@@ -136,7 +136,7 @@ test('feedback: content-length and streamed body caps enforce before token verif
 
 test('feedback: missing secret denies instead of silently disabling verification; storage error retains cooldown',async()=>{
  const {e}=feedbackEnv();let calls=0;
- await mocked(async()=>{calls++;return Response.json({success:true})},async()=>{
+ await mocked(async()=>{calls++;return Response.json({success:true, hostname:'youtubejiexisite.pages.dev'})},async()=>{
   assert.equal((await worker.fetch(feedback(),{...e,TURNSTILE_SECRET_KEY:''})).status,503);
   const down={...e,FEEDBACK_KV:{put:async()=>{throw Error('down')}}};assert.equal((await worker.fetch(feedback(),down)).status,500);
   assert.equal((await worker.fetch(feedback(),down)).status,429);assert.equal(calls,2);
@@ -169,7 +169,7 @@ test('feedback: exhausted raw-input budget never reads body; stalled read stops 
 
 test('feedback: independent isolates share atomic cooldown even after releasing upload leases',async()=>{
  const {e,records}=feedbackEnv(),other=(await import('../_worker.js?feedback-cross-instance')).default;
- await mocked(async()=>Response.json({success:true}),async()=>{
+ await mocked(async()=>Response.json({success:true, hostname:'youtubejiexisite.pages.dev'}),async()=>{
   assert.equal((await worker.fetch(feedback(),e)).status,200);
   assert.equal((await other.fetch(feedback(),e)).status,429);
   assert.equal([...records.keys()].filter(k=>k.startsWith('fb_')).length,1);
