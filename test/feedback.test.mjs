@@ -1,4 +1,4 @@
-// 在线反馈与桌宠路由 + 管理员登录安全校验（旧异步 /api/feedback 与 /admin 已移除）
+// 在线反馈与桌宠路由 + 管理员登录防渗透安全校验（旧异步 /api/feedback 与 /admin 已移除）
 import { test } from 'node:test';
 import { sqliteD1 } from './helpers/d1.mjs';
 import assert from 'node:assert/strict';
@@ -56,35 +56,71 @@ test('old /api/feedback and /admin are removed; live chat & pet endpoints respon
   assert.equal(pet.headers.get('content-type'), 'image/webp');
 });
 
-test('admin login: JSON only, same-origin only, per-site lockout', async () => {
+test('admin login: strict origin, body limit, D1 atomic lockout, cookie revocation, ?key= stripped, Turnstile enforced', async () => {
   const of = globalThis.fetch; globalThis.fetch = async () => { throw new Error('no net'); };
   try {
     const t = mk();
-    const L = (init, host) => call('/api/admin/login', { method: 'POST', ...init }, t.env, host);
-    let r = await L({ headers: { 'content-type': 'application/x-www-form-urlencoded', 'cf-connecting-ip': '4.4.4.4' }, body: 'key=adm-secret-123' });
+    const L = (init, host = H) => call('/api/admin/login', { method: 'POST', ...init }, t.env, host);
+    // 非 JSON -> 415
+    let r = await L({ headers: { 'content-type': 'application/x-www-form-urlencoded', Origin: H, 'cf-connecting-ip': '4.4.4.4' }, body: 'key=adm-secret-123' });
     assert.equal(r.status, 415);
-    r = await L({ headers: { 'content-type': 'text/plain', 'cf-connecting-ip': '4.4.4.4' }, body: '{"key":"adm-secret-123"}' });
+    r = await L({ headers: { 'content-type': 'text/plain', Origin: H, 'cf-connecting-ip': '4.4.4.4' }, body: '{"key":"adm-secret-123"}' });
     assert.equal(r.status, 415);
+    // 无 Origin 裸 POST、跨站 Origin、非 same-origin Sec-Fetch-Site -> 403
+    r = await L({ headers: { 'content-type': 'application/json', 'cf-connecting-ip': '4.4.4.4' }, body: '{"key":"adm-secret-123"}' });
+    assert.equal(r.status, 403);
     r = await L({ headers: { 'content-type': 'application/json', 'Sec-Fetch-Site': 'cross-site', 'cf-connecting-ip': '4.4.4.4' }, body: '{"key":"wrong"}' });
     assert.equal(r.status, 403);
     r = await L({ headers: { 'content-type': 'application/json', 'Sec-Fetch-Site': 'same-site', 'cf-connecting-ip': '4.4.4.4' }, body: '{"key":"wrong"}' });
     assert.equal(r.status, 403);
     r = await L({ headers: { 'content-type': 'application/json', Origin: 'https://evil.example', 'cf-connecting-ip': '4.4.4.4' }, body: '{"key":"wrong"}' });
     assert.equal(r.status, 403);
-    assert.ok(![...t.store.keys()].some(k => k.startsWith('admfail_')));
+    // 空密码 / 类型混淆 / 超大 body
+    r = await L({ headers: { 'content-type': 'application/json', Origin: H, 'cf-connecting-ip': '4.4.4.4' }, body: '{"key":""}' });
+    assert.equal(r.status, 400);
+    r = await L({ headers: { 'content-type': 'application/json', Origin: H, 'cf-connecting-ip': '4.4.4.4' }, body: '{"key":["x"]}' });
+    assert.equal(r.status, 400);
+    r = await L({ headers: { 'content-type': 'application/json', Origin: H, 'content-length': '99999', 'cf-connecting-ip': '4.4.4.4' }, body: '{"key":"a"}' });
+    assert.equal(r.status, 413);
+    // 缺 IP -> 503 fail-closed
+    r = await L({ headers: { 'content-type': 'application/json', Origin: H }, body: '{"key":"adm-secret-123"}' });
+    assert.equal(r.status, 503);
 
+    // 正常登录 + 登出立即服务端吊销 Cookie
     r = await L({ headers: { 'content-type': 'application/json', 'Sec-Fetch-Site': 'same-origin', Origin: H, 'cf-connecting-ip': '4.4.4.4' }, body: '{"key":"adm-secret-123"}' });
     assert.equal(r.status, 200);
-    assert.match(r.headers.get('set-cookie') || '', /jx_admin=/);
+    const cookie = (r.headers.get('set-cookie') || '').split(';')[0];
+    assert.match(cookie, /^jx_admin=/);
+    assert.equal((await call('/dashboard', { headers: { Cookie: cookie } }, t.env)).status, 200);
+    const out = await call('/api/admin/logout', { method: 'POST', headers: { Origin: H, Cookie: cookie } }, t.env);
+    assert.equal(out.status, 200);
+    assert.equal((await call('/dashboard', { headers: { Cookie: cookie } }, t.env)).status, 401);
 
-    for (let i = 0; i < 10; i++) {
-      r = await L({ headers: { 'content-type': 'application/json', 'cf-connecting-ip': '4.4.4.5' }, body: '{"key":"wrong"}' });
-      assert.equal(r.status, 403);
-    }
-    r = await L({ headers: { 'content-type': 'application/json', 'cf-connecting-ip': '4.4.4.5' }, body: '{"key":"adm-secret-123"}' });
+    // URL ?key= 旧书签不再登录，直接剥离跳转不发 Cookie
+    const leg = await call('/dashboard?key=adm-secret-123', {}, t.env);
+    assert.equal(leg.status, 302);
+    assert.equal(leg.headers.get('location'), '/dashboard');
+    assert.equal(leg.headers.get('set-cookie'), null);
+
+    // D1 并发原子锁定（按站点隔离单 IP 键 + 共享全局 af_fail:global）
+    const rs = await Promise.all(Array.from({ length: 15 }, () =>
+      L({ headers: { 'content-type': 'application/json', Origin: H, 'cf-connecting-ip': '4.4.4.5' }, body: '{"key":"wrong"}' })
+    ));
+    assert.equal(rs.filter(x => x.status === 403).length, 10);
+    assert.equal(rs.filter(x => x.status === 429).length, 5);
+    r = await L({ headers: { 'content-type': 'application/json', Origin: H, 'cf-connecting-ip': '4.4.4.5' }, body: '{"key":"adm-secret-123"}' });
     assert.equal(r.status, 429);
-    assert.ok(t.store.has('admfail_site-a.pages.dev_4.4.4.5'));
-    r = await L({ headers: { 'content-type': 'application/json', 'cf-connecting-ip': '4.4.4.5' }, body: '{"key":"adm-secret-123"}' }, 'https://site-b.pages.dev');
+    // B 站单 IP 未被锁，照常登录
+    r = await L({ headers: { 'content-type': 'application/json', Origin: 'https://site-b.pages.dev', 'cf-connecting-ip': '4.4.4.5' }, body: '{"key":"adm-secret-123"}' }, 'https://site-b.pages.dev');
+    assert.equal(r.status, 200);
+
+    // Turnstile 强校验
+    const tsEnv = { ...t.env, TURNSTILE_DISABLED: '', TURNSTILE_SITE_KEY: 'pub', TURNSTILE_SECRET_KEY: 'sec' };
+    r = await call('/api/admin/login', { method: 'POST', headers: { 'content-type': 'application/json', Origin: H, 'cf-connecting-ip': '4.4.4.6' }, body: '{"key":"adm-secret-123"}' }, tsEnv);
+    assert.equal(r.status, 400);
+    assert.equal((await r.json()).code, 'HUMAN_REQUIRED');
+    globalThis.fetch = async (u) => String(u).includes('siteverify') ? Response.json({ success: true, hostname: 'site-a.pages.dev', action: 'admin_login' }) : of(u);
+    r = await call('/api/admin/login', { method: 'POST', headers: { 'content-type': 'application/json', Origin: H, 'cf-connecting-ip': '4.4.4.6' }, body: '{"key":"adm-secret-123","turnstile":"ok-tok"}' }, tsEnv);
     assert.equal(r.status, 200);
   } finally { globalThis.fetch = of; }
 });
