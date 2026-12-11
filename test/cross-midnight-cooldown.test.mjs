@@ -48,7 +48,7 @@ test('old /api/feedback route is removed (404)',async()=>{
  assert.equal((await worker.fetch(request,e)).status,404);
 });
 test('youtube parse uses no interval cooldown: back-to-back parses pass, daily 20 still holds',async()=>clock(async set=>{
- assert.match(source,/rateTake\(env, 'youtube', parseIp, RL_DAILY_LIMIT, PARSE_COOLDOWN_SECS\)/);
+ assert.match(source,/rateTake\(env, 'youtube', parseIp, RL_DAILY_LIMIT, PARSE_COOLDOWN_SECS, 0\)/);
  assert.match(source,/const PARSE_COOLDOWN_SECS = 0;/);
  const e={PARSE_DB:sqliteD1()};
  for(let i=0;i<20;i++)assert.equal((await a.rateTake(e,'youtube',ip,20,0)).ok,true);

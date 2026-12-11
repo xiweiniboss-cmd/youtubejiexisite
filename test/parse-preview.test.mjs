@@ -1,3 +1,4 @@
+import { permitted } from './helpers/permit.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -30,7 +31,7 @@ async function run(d1, data, ip) {
   const orig = globalThis.fetch;
   globalThis.fetch = async (u) => String(u).includes('/story/api/') ? new Response(JSON.stringify({ code: 2000, data })) : new Response('', { status: 404 });
   try {
-    const r = await worker.fetch(req('https://youtu.be/dQw4w9WgXcQ?si=TOKEN', ip), { TURNSTILE_DISABLED: '1', PARSE_DB: d1, REDFOX_API_KEY: 'fake' }, ctx);
+    const r = await worker.fetch(req('https://youtu.be/dQw4w9WgXcQ?si=TOKEN', ip), { TURNSTILE_DISABLED: '1', PARSE_DB: d1, ...permitted, REDFOX_API_KEY: 'fake' }, ctx);
     while (jobs.length) await jobs.shift();
     return r;
   } finally { globalThis.fetch = orig; }

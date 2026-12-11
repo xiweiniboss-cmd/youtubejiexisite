@@ -1,3 +1,4 @@
+import { permitted } from './helpers/permit.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -26,7 +27,7 @@ test('parse 上游失败 → D1 parse_log 记一行 ok=0（链接不带 si 等�
   const orig = globalThis.fetch;
   globalThis.fetch = async () => new Response('broken', { status: 500 });
   try {
-    const env = { TURNSTILE_DISABLED: '1', FEEDBACK_KV: kv, PARSE_DB: d1, REDFOX_API_KEY: 'fake' };
+    const env = { TURNSTILE_DISABLED: '1', FEEDBACK_KV: kv, PARSE_DB: d1, ...permitted, REDFOX_API_KEY: 'fake' };
     const url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=SECRETTOKEN';
     const r = await worker.fetch(new Request('https://youtubejiexisite.pages.dev/api/parse?url=' + encodeURIComponent(url), { headers: { 'cf-connecting-ip': '198.51.100.7' } }), env, ctx);
     assert.equal(r.status, 502);
@@ -53,7 +54,7 @@ test('预览部署：解析 / 下载类接口一律 403，不打上游', async (
   globalThis.fetch = async () => { calls++; return new Response('x', { status: 500 }); };
   try {
     for (const p of ['/api/parse?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ', '/api/ytdl?url=x', '/api/yt-direct?url=x', '/api/yt1080-start', '/api/yt-hd?url=x']) {
-      const r = await worker.fetch(new Request('https://feat-parse-failure-log.youtubejiexisite.pages.dev' + p, { headers: { 'cf-connecting-ip': '198.51.100.9' } }), { REDFOX_API_KEY: 'fake' }, { waitUntil() {} });
+      const r = await worker.fetch(new Request('https://feat-parse-failure-log.youtubejiexisite.pages.dev' + p, { headers: { 'cf-connecting-ip': '198.51.100.9' } }), { ...permitted, REDFOX_API_KEY: 'fake' }, { waitUntil() {} });
       assert.equal(r.status, 403, p);
       assert.match((await r.json()).error, /预览环境/);
     }
