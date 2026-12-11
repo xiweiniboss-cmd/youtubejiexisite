@@ -95,7 +95,7 @@ function jxParseHeaders(h) {
       <div class="jx-brand-name">YouTube 解析</div>
       <div class="jx-brand-sub">无水印下载</div>
     </div>
-    <p class="jx-quota">今日剩余 <b id="quotaCount">-</b> 次</p>
+    <p class="jx-quota">本站今日剩余成功解析 <b id="quotaCount">-</b> 次 · 另受共享上游额度保护</p>
   </header>
 
   <section class="jx-hero">
@@ -1062,7 +1062,7 @@ var deviceId = (function(){
     var headers = jxParseHeaders();
     if (hq) headers['X-Turnstile-Token'] = hq;
     var hUsed = false;
-    fetch(apiUrl, { headers: headers })
+    fetch(apiUrl, { headers: { ...headers, 'Idempotency-Key': crypto.randomUUID() } })
       .then(function(r){ hUsed = r.headers.get('X-Human-Token') === 'used'; return r.text().then(function(t){
         var ct = r.headers.get('content-type') || '';
         if(!/json/i.test(ct)) throw new Error('服务异常（HTTP ' + r.status + '），请稍后重试');

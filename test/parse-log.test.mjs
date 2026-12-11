@@ -1,3 +1,4 @@
+import { permitted } from './helpers/permit.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -45,7 +46,7 @@ test('解析记一行 D1；拉黑的 IP（含 IPv6 同 /64）和设备 → 403 �
   let upstream = 0;
   globalThis.fetch = async () => { upstream++; return new Response('broken', { status: 500 }); };
   try {
-    const env = { TURNSTILE_DISABLED: '1', PARSE_DB: d1, REDFOX_API_KEY: 'fake' };
+    const env = { TURNSTILE_DISABLED: '1', PARSE_DB: d1, ...permitted, REDFOX_API_KEY: 'fake' };
     const r = await worker.fetch(req('https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=SECRETTOKEN', '198.51.100.7', DEV), env, ctx);
     assert.equal(r.status, 502);
     while (jobs.length) await jobs.shift();
@@ -81,7 +82,7 @@ test('解析记一行 D1；拉黑的 IP（含 IPv6 同 /64）和设备 → 403 �
 });
 
 test('没绑 PARSE_DB：行为和以前一样', async () => {
-  const r = await worker.fetch(req('https://example.com/x', '198.51.100.20', DEV), { REDFOX_API_KEY: 'fake' }, { waitUntil() {} });
+  const r = await worker.fetch(req('https://example.com/x', '198.51.100.20', DEV), { ...permitted, REDFOX_API_KEY: 'fake' }, { waitUntil() {} });
   assert.equal(r.status, 400);
 });
 
@@ -96,7 +97,7 @@ test('没过人机验证 / 被冷却拦下的请求不写 D1；被拉黑的人�
     upstream++; return new Response('broken', { status: 500 });
   };
   try {
-    const env = { PARSE_DB: d1, REDFOX_API_KEY: 'fake', TURNSTILE_SECRET_KEY: 'secret-not-real' };
+    const env = { PARSE_DB: d1, ...permitted, REDFOX_API_KEY: 'fake', TURNSTILE_SECRET_KEY: 'secret-not-real' };
     for (let i = 0; i < 20; i++) {
       const r = await worker.fetch(req('https://www.youtube.com/watch?v=dQw4w9WgXcQ', '198.51.100.' + (40 + i), DEV), env, ctx);
       assert.ok(r.status >= 400 && r.status < 500, String(r.status));

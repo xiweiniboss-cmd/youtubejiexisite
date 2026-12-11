@@ -1,3 +1,4 @@
+import { permitted } from './helpers/permit.mjs';
 import {sqliteD1,testRequest} from './helpers/d1.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -132,7 +133,7 @@ test('turnstile: yt-hd / ytdl / yt1080-start / yt-direct without a pass -> 403, 
     for (const p of ['/api/yt-hd?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ', '/api/ytdl?v=dQw4w9WgXcQ&itag=137',
       '/api/ytdl?url=https%3A%2F%2Frr1---sn.googlevideo.com%2Fvideoplayback', '/api/yt1080-start?url=https%3A%2F%2Fyoutu.be%2Fabc',
       '/api/yt-direct?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ']) {
-      const r = await call(p, { ...ENV, YT_MERGE_TOKEN: 'm', REDFOX_API_KEY: 'k' }, { method: p.includes('1080') ? 'POST' : 'GET' });
+      const r = await call(p, { ...ENV, YT_MERGE_TOKEN: 'm', ...permitted, REDFOX_API_KEY: 'k' }, { method: p.includes('1080') ? 'POST' : 'GET' });
       assert.equal(r.resp.status, 403, p);
       assert.equal(r.body.code, 'HUMAN_REQUIRED', p);
       assert.equal(r.body.error, '请先完成人机验证');
