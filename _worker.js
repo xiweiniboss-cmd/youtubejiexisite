@@ -1780,8 +1780,6 @@ h2{font-size:16px;margin:24px 0 12px;color:#f1f1f3}
 .refresh{margin-top:16px;text-align:center}
 .refresh button{background:#2a2a34;border:none;border-radius:12px;padding:12px 32px;font-size:14px;color:#f1f1f3;cursor:pointer}
 .err{text-align:center;color:#ff8ba0;margin-top:20px;font-size:14px}
-.links{margin-top:16px;text-align:center;font-size:13px}
-.links a{color:#9a9aa3;margin:0 8px}
 </style></head>
 <body><div class="wrap">
 <h1>📊 数据总览 <span id="time"></span></h1>
@@ -1809,7 +1807,6 @@ h2{font-size:16px;margin:24px 0 12px;color:#f1f1f3}
 <div class="panel" id="histList"><div style="color:#9a9aa3;font-size:13px;text-align:center">加载中…</div></div>
 
 <div class="refresh"><button onclick="load()">🔄 刷新</button></div>
-<div class="links"><a href="/admin" id="adminLink">💬 反馈管理</a></div>
 </div><script>
 const COLORS = ['#FE2C55','#25F4EE','#FFC107','#9C27B0','#FF7A1A','#4CAF50'];
 const COUNTRY_ZH = {CN:'中国',US:'美国',JP:'日本',KR:'韩国',HK:'香港',TW:'台湾',MO:'澳门',SG:'新加坡',GB:'英国',DE:'德国',FR:'法国',IT:'意大利',ES:'西班牙',CA:'加拿大',AU:'澳大利亚',NZ:'新西兰',RU:'俄罗斯',IN:'印度',BR:'巴西',MX:'墨西哥',TH:'泰国',MY:'马来西亚',ID:'印度尼西亚',PH:'菲律宾',VN:'越南',TR:'土耳其',AE:'阿联酋',XX:'未知'};

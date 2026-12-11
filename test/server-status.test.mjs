@@ -261,8 +261,18 @@ test('index.html: card is collapsed by default; online / auth / 5xx / 404 / offl
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(html, /<p class="jx-count">本站已解析 <b id="parseCount">-<\/b> 次<\/p>/);
   assert.match(html, /<!-- 服务器状态/);
-  assert.match(html, /id="srvDetail" style="display:none"/);
-  assert.match(html, /详情 ▾/);
+  const toggle = html.match(/<button\b([^>]*\bid="srvToggle"[^>]*)>([^<]*)<\/button>/);
+  assert.ok(toggle);
+  assert.equal(toggle[2], '详情');
+  assert.match(toggle[1], /\baria-controls="srvDetail"/);
+  assert.match(toggle[1], /\baria-expanded="false"/);
+  const detail = html.match(/<div\b[^>]*\bid="srvDetail"[^>]*>/);
+  assert.ok(detail);
+  assert.match(detail[0], /style="display:none"/);
+  const card = html.match(/<div\b[^>]*\bid="srvCard"[^>]*>/);
+  assert.ok(card);
+  const initialClasses = card[0].match(/class="([^"]*)"/)[1].split(/\s+/);
+  assert.ok(!initialClasses.includes('is-open'));
   const script = html.split('<script>').map((x) => x.split('</script>')[0]).find((x) => x.includes("$('srvCard')"));
   assert.ok(script);
   const ids = [...html.matchAll(/id="(srv[A-Za-z0-9]+)"/g)].map((m) => m[1]);
@@ -270,6 +280,14 @@ test('index.html: card is collapsed by default; online / auth / 5xx / 404 / offl
     const els = {};
     for (const id of ids) els[id] = { textContent: '-', innerHTML: '-', className: '', style: { display: '', width: '' }, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } };
     els.srvDetail.style.display = 'none';
+    els.srvToggle.textContent = toggle[2];
+    els.srvToggle.attrs = Object.fromEntries([...toggle[1].matchAll(/(aria-[\w-]+)="([^"]*)"/g)]
+      .map(([, name, value]) => [name, value]));
+    const classes = new Set(initialClasses);
+    els.srvCard.classList = {
+      toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
+      contains(name) { return classes.has(name); }
+    };
     let pings = 0, clock = 0;
     const ctx = {
       document: { hidden: false, getElementById: (id) => els[id] || null, addEventListener() {} },
@@ -302,13 +320,15 @@ test('index.html: card is collapsed by default; online / auth / 5xx / 404 / offl
   assert.match(e.srvMem.innerHTML, /25%.*1\.0\/4\.0 GB/);
   assert.equal(e.srvRun.textContent, '1');
   assert.equal(e.srvQueue.textContent, '0');
-  e.srvToggle.onclick();
-  assert.equal(e.srvDetail.style.display, '');
-  assert.equal(e.srvToggle.textContent, '收起 ▴');
-  assert.equal(e.srvToggle.attrs['aria-expanded'], 'true');
-  e.srvToggle.onclick();
-  assert.equal(e.srvDetail.style.display, 'none');
-  assert.equal(e.srvToggle.textContent, '详情 ▾');
+  for (let clicks = 0; clicks <= 6; clicks++) {
+    if (clicks) e.srvToggle.onclick();
+    const open = clicks % 2 === 1;
+    assert.equal(e.srvDetail.style.display, open ? '' : 'none');
+    assert.equal(e.srvToggle.textContent, open ? '收起' : '详情');
+    assert.equal(e.srvToggle.attrs['aria-controls'], 'srvDetail');
+    assert.equal(e.srvToggle.attrs['aria-expanded'], String(open));
+    assert.equal(e.srvCard.classList.contains('is-open'), open);
+  }
 
   // 第 1 次 ping 失败：取剩下两次（100、30）的中位数 65；全失败才是 "-"
   e = await run(ONLINE, 1);
