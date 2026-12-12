@@ -1,0 +1,13 @@
+// Cloudflare Pages output: dist/. Only the default fetch handler is an entry
+// point. The source also exports constants and helpers for Node tests.
+import { build } from 'esbuild';
+import { cp, mkdir } from 'node:fs/promises';
+
+await mkdir('dist',{recursive:true});
+for (const asset of ['index.html','jiexi.css','og.png','pet-chat.js','ytmerge.js','fonts','ffmpeg']) {
+  await cp(asset,'dist/'+asset,{recursive:true});
+}
+await build({
+  stdin:{contents:"export { default } from './_worker.js';",resolveDir:process.cwd()},
+  bundle:true,format:'esm',platform:'neutral',target:'es2022',outfile:'dist/_worker.js'
+});
