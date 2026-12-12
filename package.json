@@ -1,0 +1,12 @@
+{
+  "name": "youtubejiexisite",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "node build-pages.mjs",
+    "test": "node --import ./test/helpers/offline.mjs --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
