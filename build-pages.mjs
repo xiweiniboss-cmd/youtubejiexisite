@@ -4,7 +4,7 @@ import { build } from 'esbuild';
 import { cp, mkdir } from 'node:fs/promises';
 
 await mkdir('dist',{recursive:true});
-for (const asset of ['index.html','jiexi.css','og.png','pet-chat.js','ytmerge.js','fonts','ffmpeg']) {
+for (const asset of ['index.html','jiexi.css','skins.css','skins.js','closure.webp','og.png','pet-chat.js','ytmerge.js','fonts','ffmpeg']) {
   await cp(asset,'dist/'+asset,{recursive:true});
 }
 await build({
