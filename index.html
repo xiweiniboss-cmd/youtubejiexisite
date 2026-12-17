@@ -1417,9 +1417,12 @@ const quotaSync = (() => {
     refresh();
   }
 
+  // 规范链接与原链接可串行各用 25 秒，另留验证、结算及下载票据签发时间。
+  const parseTimeoutMs = 80000;
+
   // 仅在本地校验和人机验证通过后创建。读完响应体之前，结算结果仍未知。
   function begin(controller = new AbortController()) {
-    const timer = setTimeout(() => controller.abort(), 40000);
+    const timer = setTimeout(() => controller.abort(), parseTimeoutMs);
     let unknown = true;
     return {
       signal: controller.signal,
