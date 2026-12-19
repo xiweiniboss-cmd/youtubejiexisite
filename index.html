@@ -24,6 +24,11 @@
 <style>
 .ts-parse.ts-compact{ display:flex; justify-content:center; }
 </style>
+<link rel="stylesheet" href="/skins.css">
+<link rel="stylesheet" href="/coast.css">
+<script src="/skins.js?v=perf1"></script>
+<script defer src="/video-save.js?v=1"></script>
+<script defer fetchpriority="high" src="/coast.js?v=perf1"></script>
 <script id="jx-device">
 // 防滥用设备 ID：首次访问时在本机浏览器生成一个随机 UUID，解析时放在请求头 X-Device-Id
 var jxDeviceUuid = (function () {
@@ -83,11 +88,6 @@ function jxParseHeaders(h) {
   return h;
 }
 </script>
-<link rel="stylesheet" href="/skins.css">
-<script src="/skins.js"></script>
-<script defer src="/closure-motion.js"></script>
-<link rel="stylesheet" href="/coast.css">
-<script defer src="/coast.js?v=auto1"></script>
 </head>
 <body>
   <div class="coast-only coast-scene">
@@ -282,7 +282,7 @@ function jxParseHeaders(h) {
       </div>
     </div>
     <button type="button" class="btn" id="saveBtn" style="display:none" onclick="window.__saveFile()">下载完成，点这里保存</button>
-    <div class="hint" id="dlHint" style="display:none">iPhone 会弹出分享菜单，点「存储视频」即可保存到相册；没弹出就点「点这里保存」<br>直链有时效，解析完尽快下载</div>
+    <div class="hint" id="dlHint" style="display:none">iPhone 下载完成后，在分享菜单中选「存储视频」。若菜单未打开，请点「保存视频」。<br>直链有时效，解析完尽快下载</div>
   </div>
 
   <!-- 历史解析：只存原链接 / 标题 / 封面 / 时间在本机浏览器，不上传、不存直链；直链会过期，需要时点「重新解析」 -->
@@ -447,6 +447,8 @@ var deviceId = (function(){
         if(state==='running') document.getElementById('dlProgTxt').textContent='正在继续下载…';
       }
     });
+    // Keep ordinary downloads next to their quality selector.
+    document.getElementById('resList')?.after?.(document.getElementById('dlProg'), document.getElementById('saveBtn'));
     activeDownload=control;
     document.getElementById('dlResumeHint').textContent='暂停保留当前页面内已下载的部分；不要刷新或关闭页面。合并处理阶段不能暂停。';
     var box=document.getElementById('dlControls'); box.style.display='block';
@@ -468,8 +470,7 @@ var deviceId = (function(){
   function fetchBlobProgress(url,onProgress,control){
     return window.YTFetch.getProxy(url,null,onProgress,control);
   }
-  // 下载完成后保存：iPhone 的分享菜单必须由“点击”直接触发，下载几十秒后再自动调用会被系统静默拒绝，
-  // 所以自动尝试一次，失败就亮出「点这里保存」按钮让用户再点一下（新的点击一定能弹出）。
+  // 下载完成后保存。苹果设备优先显示保存弹窗。组件未加载时保留原有分享和手动保存路径。
   var _pendingFile = null;
   // 微信 / QQ / 微博 / 抖音等内置浏览器：既不支持 navigator.share 文件，也不认 blob 下载，点了没反应，存不进相册。
   var IN_APP_UA = /MicroMessenger|QQ\/|MQQBrowser.*QQ|Weibo|DingTalk|aweme|BytedanceWebview|AlipayClient|XiaoHongShu|Lark/i;
@@ -509,6 +510,7 @@ var deviceId = (function(){
   }
   function __hkHideBtn(){ _pendingFile = null; var b = document.getElementById('saveBtn'); if (b) b.style.display = 'none'; }
   function __hkSaveFile(file, fromTap){
+    if (!fromTap && window.JxVideoSave?.present(file)) { __hkHideBtn(); return; }
     if (__hkCanShare(file)) {
       return navigator.share({ files: [file], title: file.name }).then(__hkHideBtn).catch(function(e){
         if (e && e.name === 'AbortError') { if (!fromTap) __hkShowBtn(file); return; }
@@ -527,27 +529,33 @@ var deviceId = (function(){
   }
   window.__saveFile = function(){ if (_pendingFile) __hkSaveFile(_pendingFile, true); };
   function fmtMB(b){ return (b/1048576).toFixed(1) + ' MB'; }
+  var nextDlPaint = 0;
   function setDlProg(received, total){
+    if (received && received !== total && Date.now() < nextDlPaint) return;
+    nextDlPaint = received ? Date.now() + 80 : 0;
     var wrap = document.getElementById('dlProg');
     var bar = document.getElementById('dlProgBar');
     var txt = document.getElementById('dlProgTxt');
     wrap.style.display = 'block';
     if(total > 0){
-      var pct = Math.min(100, Math.round(received / total * 100));
+      var pct = Math.min(99, Math.floor(received / total * 100));
       bar.style.width = pct + '%';
       bar.style.opacity = '';
       txt.textContent = '下载中 ' + pct + '%（' + fmtMB(received) + ' / ' + fmtMB(total) + '）';
     }else{
-      bar.style.width = '100%';
+      bar.style.width = '0%';
       bar.style.opacity = '.4';
       txt.textContent = '下载中，已接收 ' + fmtMB(received) + '…';
     }
   }
   function resetDlProg(){
+    nextDlPaint = 0;
     var bar = document.getElementById('dlProgBar');
     bar.style.width = '0%'; bar.style.opacity = '';
     document.getElementById('dlProgTxt').textContent = '准备下载…';
-    document.getElementById('dlProg').style.display = 'block';
+    var progress = document.getElementById('dlProg');
+    progress.style.display = 'block';
+    progress.scrollIntoView?.({block: 'nearest'});
   }
   function hideDlProg(){ document.getElementById('dlProg').style.display = 'none'; }
 
@@ -1243,8 +1251,8 @@ var deviceId = (function(){
     if (/webm|matroska/i.test(blobType || '')) return n;
     return /\.mp4$/i.test(n) ? n : n.replace(/\.(webm|mkv|m4v|mov)$/i, '') + '.mp4';
   }
-  // 服务器合并的成品（常常几百 MB）：不再读进内存。先经同源 /api/yt1080-file 取 1 字节确认能下（拿到大小；
-  // 服务器判出 iPhone 存不了的编码会回 415 中文错误），再用普通 <a> 交给浏览器下载（接口带 attachment + Range）。
+  // 服务器合并的成品先经同源 /api/yt1080-file 取 1 字节确认能下（拿到大小；
+  // 服务器判出 iPhone 存不了的编码会回 415 中文错误），优先用支持暂停和续传的站内下载。
   function mergedSizeOf(res){
     var m = /\/(\d+)\s*$/.exec(res.headers.get('Content-Range') || '');
     if (res.status === 206 && m) return Number(m[1]);
@@ -1254,13 +1262,15 @@ var deviceId = (function(){
   var MERGED_NATIVE_MAX = 100 * 1048576;
   function downloadMergedInPage(jobId, filename, report){
     var control=beginDownload(); if(!control){ resetMergeBtn(); return; }
+    // Server merges can start with the result card still hidden.
+    document.getElementById('merge1080Status')?.after?.(document.getElementById('dlProg'), document.getElementById('saveBtn'));
     setMergeBtn('正在下载成品…', true);
     resetDlProg();
     control.guard(Promise.resolve()).then(function(){ return fetchBlobProgress('/api/yt1080-file?id=' + encodeURIComponent(jobId), setDlProg, control); }).then(function(blob){
       finishDownload(control);
       hideDlProg();
       resetMergeBtn();
-      report('合并完成，文件 ' + fmtMB(blob.size) + '，正在弹出保存…');
+      report('合并完成，文件 ' + fmtMB(blob.size) + '，请选择保存位置。');
       __hkSave(blob, mergedName(filename, blob.type));
     }).catch(function(e){
       control.fail(e); finishDownload(control);
@@ -1285,6 +1295,8 @@ var deviceId = (function(){
       try { if (res.body && res.body.cancel) res.body.cancel(); } catch(e){}
       // 单次下载服务器最多放 10 分钟（MERGE_READ_POLICY.streamMs）：100 MB 以上或大小未知，走页面内可「继续下载」的老路
       if (!size || size > MERGED_NATIVE_MAX) return downloadMergedInPage(jobId, filename, report);
+      // 保留原来的暂停、重试和文件校验。组件不可用时仍能用原生链接下载。
+      if (window.JxVideoSave) return downloadMergedInPage(jobId, filename, report);
       var name = mergedName(filename, ct);
       var a = document.createElement('a');
       a.href = href; a.download = name; a.rel = 'noopener';
@@ -1936,6 +1948,6 @@ window.showOriginalWork = function (source, data) {
 })();
 </script>
 
-<script src="/pet-chat.js" data-site="youtube" data-input="urlInput"></script>
+<script defer src="/pet-chat.js" data-site="youtube" data-input="urlInput"></script>
 </body>
 </html>

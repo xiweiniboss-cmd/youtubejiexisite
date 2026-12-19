@@ -978,7 +978,25 @@ async function parseYoutubeViaRedFox(shareText, apiKey, debug) {
 }
 
 // ---------- 解析 ----------
-async function handleParse(request, env) {
+// 只有非关键统计可在响应后完成。额度和计费仍须同步确认。
+async function recordParseStats(kv, cf, ip, deviceId) {
+  const cc = String(cf.country || 'XX').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'XX';
+  const entry = { t: Date.now(), ip, dev: deviceId || '', cc, region: cf.region || '', city: cf.city || '' };
+  async function increment(key) {
+    const current = Number((await kv.get(key)) || 0);
+    await kv.put(key, String(current + 1));
+  }
+  async function history() {
+    const key = 'parsehist_youtube';
+    const raw = await kv.get(key);
+    let list;
+    try { list = JSON.parse(raw || '[]'); } catch {}
+    await kv.put(key, JSON.stringify([entry, ...(Array.isArray(list) ? list.slice(0, 19) : [])]));
+  }
+  await Promise.allSettled([increment('stats_parse_youtube'), increment('geoparse_youtube_' + cc), history()]);
+}
+
+async function handleParse(request, env, ctx) {
   const apiKey = (env.REDFOX_API_KEY || '').trim();
   if (!apiKey) return json({ ok: false, error: '解析服务暂不可用，请稍后重试' }, 503);
   const reqUrl = new URL(request.url);
@@ -1016,43 +1034,11 @@ async function handleParse(request, env) {
         title: result.title,
         media: 'video',
       });
-      // 本站解析次数统计（仅成功计数）
       if (env.FEEDBACK_KV) {
-        try {
-          const cur = Number((await env.FEEDBACK_KV.get('stats_parse_youtube')) || 0);
-          await env.FEEDBACK_KV.put('stats_parse_youtube', String(cur + 1));
-        } catch {}
+        const stats = recordParseStats(env.FEEDBACK_KV, request.cf || {}, parseIp, deviceId);
+        if (ctx?.waitUntil) ctx.waitUntil(stats);
+        else await stats;
       }
-      // 解析者归属地分布（按站点+国家聚合）
-      if (env.FEEDBACK_KV) {
-        try {
-          const cf = request.cf || {};
-          const cc = String(cf.country || 'XX').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'XX';
-          const gk = 'geoparse_youtube_' + cc;
-          const gc = Number((await env.FEEDBACK_KV.get(gk)) || 0);
-          await env.FEEDBACK_KV.put(gk, String(gc + 1));
-        } catch {}
-      }
-      // 最近解析记录（每站保留最近 20 条）
-      if (env.FEEDBACK_KV) {
-        try {
-          const cf2 = request.cf || {};
-          const hk = 'parsehist_youtube';
-          let hist = [];
-          try { hist = JSON.parse((await env.FEEDBACK_KV.get(hk)) || '[]'); } catch {}
-          if (!Array.isArray(hist)) hist = [];
-          hist.unshift({
-            t: Date.now(),
-            ip: parseIp,
-            dev: deviceId || '',
-            cc: String(cf2.country || 'XX').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'XX',
-            region: cf2.region || '',
-            city: cf2.city || '',
-          });
-          await env.FEEDBACK_KV.put(hk, JSON.stringify(hist.slice(0, 20)));
-        } catch {}
-      }
-      if (!(await ytTicketIssue(env, parseIp, result && result.videoId))) return json({ok:false,error:RL_BUSY.msg},503);
       return json({ ok: true, ...result });
     } catch (e) {
       if (e.protectedStatus) throw e;
@@ -3779,7 +3765,7 @@ function createParseLog(site, opts) {
     if (await check(request, env, ctx)) return blockedResponse();
     return run();
   }
-  // 用法：return pl.wrap(request, env, ctx, () => handleParse(request, env));  handleParse 里过了人机验证和频控后调 plPass(request)，
+  // 用法：return pl.wrap(request, env, ctx, () => handleParse(request, env, ctx));  handleParse 里过了人机验证和频控后调 plPass(request)，
   // 解析成功拿到结果后调 plMeta(request, { cover, title, media })
   async function wrap(request, env, ctx, run) {
     if (plIsPreview(request, env)) return plPreviewResponse();
@@ -3841,7 +3827,7 @@ function routeHumanGated(pathname, request, env, ctx) {
   if (pathname === '/api/human-pass') return json({ok:true});
   // 预览部署（<分支或哈希>.youtubejiexisite.pages.dev）不提供解析 / 下载类接口（预览没配人机验证，免得变成公开接口）
   if (plIsPreview(request, env)) return plPreviewResponse();
-  if (pathname === '/api/parse') return pl.wrap(request, env, ctx, () => handleParse(request, env));
+  if (pathname === '/api/parse') return pl.wrap(request, env, ctx, () => handleParse(request, env, ctx));
   // 下载类接口也查黑名单（只查不记）
   if (pathname === '/api/ytdl') return pl.guard(request, env, ctx, () => handleYtDl(request, env));
   if (pathname === '/api/yt1080-start') return pl.guard(request, env, ctx, () => handleYt1080Start(request, env));

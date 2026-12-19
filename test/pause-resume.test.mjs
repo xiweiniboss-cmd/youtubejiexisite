@@ -301,3 +301,36 @@ test('real paused download survives weak-network failure and late callbacks; onl
   assert.equal(h.calls.filter(c=>c.url.startsWith('/api/human-pass')).length,2);
   assert.equal(h.calls.some(c=>/api\/parse|yt1080-start/.test(c.url)),false);
 });
+
+test('validated ranges overlap a slow first segment and still assemble in offset order', async () => {
+  const CH = 8 * 1024 * 1024;
+  const bytes = new Uint8Array(CH * 2 + 31);
+  bytes.fill(1,0,CH);
+  bytes.fill(2,CH,CH*2);
+  bytes.fill(3,CH*2);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const starts = [];
+  const context = {window:{},Blob,AbortController,Set,async fetch(url,{headers}){
+    const [,a,b] = headers.Range.match(/bytes=(\d+)-(\d+)/);
+    const start = +a, end = Math.min(+b,bytes.length-1);
+    starts.push(start);
+    if (start) assert.equal(headers['If-Range'],'"v1"');
+    const body = start ? bytes.subarray(start,end+1) : new ReadableStream({
+      async start(c){
+        c.enqueue(bytes.subarray(0,262144));
+        await held;
+        c.enqueue(bytes.subarray(262144,CH));
+        c.close();
+      }
+    });
+    return new Response(body,{status:206,headers:{ETag:'"v1"','Content-Range':`bytes ${start}-${end}/${bytes.length}`}});
+  }};
+  vm.runInNewContext(source.slice(source.indexOf('window.YTFetch =')), context);
+  const result = context.window.YTFetch.getProxy('/file');
+  try {
+    await until(() => starts.length === 3);
+    assert.deepEqual(starts,[0,CH,CH*2]);
+  } finally { release(); }
+  await matches(await result,bytes);
+});

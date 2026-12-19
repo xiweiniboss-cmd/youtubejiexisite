@@ -143,6 +143,9 @@ window.YTFetch = (function(){
   async function getProxy(proxyUrl, type, onProg, control){
     control=control || createControl(); onProg=onProg || function(){};
     var got=0, total=null, identity=null, known=false, ranged=false, slots=[];
+    // 先验证响应范围和文件标识，再用空闲并发槽预取后续分段。
+    var allowParallel;
+    var prefixReady = new Promise(function(resolve){ allowParallel = resolve; });
     function progress(){ onProg(got,total || 0); }
     async function part(job){
       var failures=0;
@@ -181,6 +184,11 @@ window.YTFetch = (function(){
             var n=r.value.byteLength;
             if(job.end!==null && job.start+job.bytes+n>job.end+1) throw error('下载分段长度错误','RANGE_INVALID');
             job.chunks.push(r.value); job.bytes+=n; got+=n; progress();
+            if (allowParallel && job.start === 0 && identity && ranged && total > CH &&
+                job.bytes >= 256 * 1024 && +cr[2] === job.end) {
+              allowParallel();
+              allowParallel = null;
+            }
           }
           if(job.end===null){ job.end=job.start+job.bytes-1; total=job.bytes; progress(); return; }
           if(job.start+job.bytes!==job.end+1) throw error('下载连接提前结束');
@@ -199,15 +207,18 @@ window.YTFetch = (function(){
     }
     try {
       var first={start:0,end:CH-1,bytes:0,chunks:[]}; slots.push(first);
-      await part(first);
+      var firstDone = part(first);
+      await Promise.race([firstDone, prefixReady]);
       if(ranged && total>CH){
         var jobs=[];
         for(var start=CH;start<total;start+=CH){ var j={start:start,end:Math.min(total,start+CH)-1,bytes:0,chunks:[]}; slots.push(j); jobs.push(j); }
         async function worker(){ while(jobs.length){ var job=jobs.shift(); await part(job); } }
-        var ws=[], parallel=Math.min(PAR,jobs.length); for(var i=0;i<parallel;i++) ws.push(worker());
+        // 首段占用一个槽位，完成后继续处理队列。合并前须等待所有分段。
+        var ws = [firstDone.then(worker)];
+        for (var i=1; i<PAR && jobs.length; i++) ws.push(worker());
         await Promise.all(ws);
       }
-      var flat=[]; slots.forEach(function(j){ flat=flat.concat(j.chunks); j.chunks=[]; });
+      var flat=[]; slots.forEach(function(j){ for (var chunk of j.chunks) flat.push(chunk); j.chunks=[]; });
       if(total!==null && got!==total) throw error('下载文件长度不完整','RANGE_INVALID');
       return new Blob(flat,{type:type || 'video/mp4'});
     } catch(e){ control.fail(e); slots.forEach(function(j){ j.chunks=[]; }); throw e; }
