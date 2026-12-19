@@ -432,11 +432,11 @@ var deviceId = (function(){
   }
   // 同一时刻只保留一个下载会话；音视频共用控制器，一起暂停、重验、取消。
   var activeDownload = null;
-  var mediaVersion = 0, hideProgressTimer, mergeProbe;
+  var mediaVersion = 0, hideProgressTimer, mergeTask = null;
   function invalidateSave(){
+    if (mergeTask) endMergeTask(mergeTask);
     mediaVersion++;
     if (hideProgressTimer) { clearTimeout(hideProgressTimer); hideProgressTimer = null; }
-    if (mergeProbe) { mergeProbe.abort(); mergeProbe = null; resetMergeBtn(); }
     window.JxVideoSave?.reset?.();
     __hkHideBtn();
     return mediaVersion;
@@ -447,8 +447,13 @@ var deviceId = (function(){
     var control=window.YTFetch.createControl({
       beforeResume:ensureHumanPass,
       onHumanExpired:function(e){ humanDone('',e); },
-      onCapability:function(message){ document.getElementById('dlPause').disabled=control.state==='running'; document.getElementById('dlResumeHint').textContent=message; },
+      onCapability:function(message){
+        if (activeDownload !== control) return;
+        document.getElementById('dlPause').disabled=control.state==='running';
+        document.getElementById('dlResumeHint').textContent=message;
+      },
       onState:function(state,message){
+        if (activeDownload !== control) return;
         var button=document.getElementById('dlPause');
         button.disabled=(state==='running' && !control.resumable) || state==='verifying' || state==='done' || state==='failed';
         button.textContent=state==='paused' ? '继续下载' : state==='verifying' ? '正在重新验证…' : '暂停下载';
@@ -497,10 +502,7 @@ var deviceId = (function(){
     }
     hideDlProg();
   }
-  window.addEventListener('pagehide', function(){
-    clearMedia();
-    if (mergeTimer) { clearInterval(mergeTimer); mergeTimer = null; resetMergeBtn(); }
-  });
+  window.addEventListener('pagehide', clearMedia);
   // 微信 / QQ / 微博 / 抖音等内置浏览器：既不支持 navigator.share 文件，也不认 blob 下载，点了没反应，存不进相册。
   var IN_APP_UA = /MicroMessenger|QQ\/|MQQBrowser.*QQ|Weibo|DingTalk|aweme|BytedanceWebview|AlipayClient|XiaoHongShu|Lark/i;
   function isInAppBrowser(){ return IN_APP_UA.test(navigator.userAgent || ''); }
@@ -725,7 +727,7 @@ var deviceId = (function(){
       startServerMerge('https://youtu.be/' + (d.videoId || ''), String(choice.quality), choice.mode, choice.label, function(html){
         ht.style.whiteSpace = 'pre-line';
         ht.textContent = String(html);
-        if (/失败|连不上|超时|不可用|存不了/.test(String(html))) hb.disabled = false;
+        if (!mergeBtn.disabled) hb.disabled = false;
       });
     };
     slot.appendChild(hb);
@@ -973,8 +975,13 @@ var deviceId = (function(){
   // 组件里有 token 就一律带上（服务器只在没有通行证、或通行证快到 2 小时封顶时才真去 siteverify，否则不消耗它）；
   // 没 token 时，本地通行证有效期内照常请求；服务器回 HUMAN_* 就清零重新验证。
   var TS_PASS_MS = 4 * 60 * 1000, tsPassUntil = 0;
-  function resetParseTs(){
+  function resetParseTs(expectedToken){
     if (tsParseWidgetId === null) return false;
+    // 过期请求仍需结算通行证，但不能重置另一轮挑战刚签发的令牌。
+    if (expectedToken !== undefined) {
+      var live = humanToken();
+      if (live && live !== expectedToken) return false;
+    }
     try { turnstile.reset(tsParseWidgetId); return true; } catch(e){ return false; }
   }
   // 返回待提交的验证令牌：'' = 不带 token（未配置 / 组件没出来 / 通行证有效），null = 还没完成验证
@@ -986,11 +993,11 @@ var deviceId = (function(){
     return Date.now() < tsPassUntil ? '' : null;
   }
   // 请求结束后调用：used = 响应头 X-Human-Token: used（服务器这次真用掉了 token，一次性的，要 reset 拿新的）
-  function humanDone(q, body, used){
+  function humanDone(q, body, used, stale){
     var rejected = !!(body && /^HUMAN_/.test(body.code || ''));
     if (rejected) tsPassUntil = 0;
     else if (q && used) tsPassUntil = Date.now() + TS_PASS_MS;
-    if (rejected || (q && used)) resetParseTs();
+    if (rejected || (q && used)) resetParseTs(stale ? q : undefined);
     return rejected;
   }
   var _humanPassPending = null;
@@ -1217,7 +1224,7 @@ var deviceId = (function(){
   // 1080P 带声音：经 Pages Worker 中转到 EC2，EC2 用 yt-dlp 取流 + ffmpeg 合并。
   // EC2 任务是异步的：提交后每 10 秒轮询一次状态，done 后再下载成品。
   // 下载复用同一套进度条 + iPhone 分享兜底（自动试一次，失败亮「点这里保存」）。
-  var mergeBtn = $('merge1080Btn'), mergeStatus = $('merge1080Status'), mergeTimer = null;
+  var mergeBtn = $('merge1080Btn'), mergeStatus = $('merge1080Status');
   function setMergeStatus(text){
     mergeStatus.style.display = 'block';
     mergeStatus.style.whiteSpace = 'pre-line';
@@ -1228,6 +1235,23 @@ var deviceId = (function(){
     mergeBtn.disabled = !!disabled;
   }
   function resetMergeBtn(){ setMergeBtn('服务器合并', false); }
+  // 验证、提交、轮询和成品探测共用一个归属。开始站内下载后由 activeDownload 接管。
+  function beginMergeTask(){
+    var version = invalidateSave();
+    mergeTask = {version:version, controller:new AbortController()};
+    return mergeTask;
+  }
+  function ownsMerge(task){
+    return mergeTask === task && task.version === mediaVersion;
+  }
+  function endMergeTask(task){
+    if (mergeTask !== task) return;
+    mergeTask = null;
+    if (task.poll != null) clearInterval(task.poll);
+    if (task.timeout != null) clearTimeout(task.timeout);
+    task.controller.abort();
+    if (task.version === mediaVersion) resetMergeBtn();
+  }
   function mergeChoice(){
     var v = ($('mergeQuality') && $('mergeQuality').value) || '1080|merged';
     var parts = v.split('|');
@@ -1258,13 +1282,15 @@ var deviceId = (function(){
       panel.innerHTML = html;
       panel.querySelectorAll('[data-hist-dl]').forEach(function(b){
         b.onclick = function(){
-          var item = loadHistory()[parseInt(b.getAttribute('data-hist-dl'), 10)];
+          // 在途的旧任务可能已插入历史首位，按钮对应的是渲染时的记录。
+          var item = h[parseInt(b.getAttribute('data-hist-dl'), 10)];
           if(item) downloadMerged(item.jobId, item.filename, true);
         };
       });
       panel.querySelectorAll('[data-hist-del]').forEach(function(b){
         b.onclick = function(){
-          var hh = loadHistory(); hh.splice(parseInt(b.getAttribute('data-hist-del'), 10), 1);
+          var item = h[parseInt(b.getAttribute('data-hist-del'), 10)];
+          var hh = loadHistory().filter(function(row){ return row.jobId !== item.jobId; });
           try { localStorage.setItem('yt_merge_history', JSON.stringify(hh)); } catch(e){}
           renderHistory();
         };
@@ -1297,13 +1323,19 @@ var deviceId = (function(){
   }
   var MERGED_NATIVE_MAX = 100 * 1048576;
   function downloadMergedInPage(jobId, filename, report){
-    var control=beginDownload(); if(!control){ resetMergeBtn(); return; }
+    var control=beginDownload(); if(!control) return;
     // Server merges can start with the result card still hidden.
     document.getElementById('merge1080Status')?.after?.(document.getElementById('dlProg'), document.getElementById('saveBtn'));
     setMergeBtn('正在下载成品…', true);
     resetDlProg();
-    control.guard(Promise.resolve()).then(function(){ return fetchBlobProgress('/api/yt1080-file?id=' + encodeURIComponent(jobId), setDlProg, control); }).then(function(blob){
-      if (activeDownload !== control) return;
+    function current(){ return activeDownload === control && control.mediaVersion === mediaVersion; }
+    control.guard(Promise.resolve()).then(function(){
+      if (!current()) return;
+      return fetchBlobProgress('/api/yt1080-file?id=' + encodeURIComponent(jobId), function(n,total){
+        if (current()) setDlProg(n,total);
+      }, control);
+    }).then(function(blob){
+      if (!current()) return;
       finishDownload(control);
       hideDlProg();
       resetMergeBtn();
@@ -1322,21 +1354,26 @@ var deviceId = (function(){
     if(activeDownload){ showError('已有下载任务，请先继续或取消当前任务'); return; }
     var report = function(html){ setMergeStatus(html); if (typeof onStatus === 'function') onStatus(html); };
     var href = '/api/yt1080-file?id=' + encodeURIComponent(jobId);
-    var version = invalidateSave();
+    var task = beginMergeTask();
     setMergeBtn('正在检查成品…', true);
-    var probe = mergeProbe = new AbortController(), timer;
     hideDlProg();
     ensureHumanPass().then(function(){
-      if (version !== mediaVersion) return;
-      timer = setTimeout(function(){ probe.abort(); }, 45000);
-      return fetch(href, { headers: { Range: 'bytes=0-0' }, credentials: 'same-origin', signal: probe.signal });
+      if (!ownsMerge(task)) return;
+      task.timeout = setTimeout(function(){
+        if (!ownsMerge(task)) return;
+        endMergeTask(task);
+        report('下载失败：检查成品超时，请从合并历史重试。');
+      }, 45000);
+      return fetch(href, { headers: { Range: 'bytes=0-0' }, credentials: 'same-origin', signal: task.controller.signal });
     }).then(function(res){
-      if (version !== mediaVersion) return;
+      if (!ownsMerge(task)) {
+        res?.body?.cancel()?.catch(function(){});
+        return;
+      }
       var ct = res.headers.get('Content-Type') || '';
       if (!(res.status === 200 || res.status === 206) || /json|html/i.test(ct)) return readProxyError(res);
       var size = mergedSizeOf(res);
       try { res.body?.cancel()?.catch(function(){}); } catch(e){}
-      mergeProbe = null;
       // 单次下载服务器最多放 10 分钟（MERGE_READ_POLICY.streamMs）：100 MB 以上或大小未知，走页面内可「继续下载」的老路
       if (!size || size > MERGED_NATIVE_MAX) return downloadMergedInPage(jobId, filename, report);
       // 保留原来的暂停、重试和文件校验。组件不可用时仍能用原生链接下载。
@@ -1346,48 +1383,59 @@ var deviceId = (function(){
       a.href = href; a.download = name; a.rel = 'noopener';
       document.body.appendChild(a); a.click();
       setTimeout(function(){ document.body.removeChild(a); }, 2000);
-      resetMergeBtn();
+      endMergeTask(task);
       dlHint.style.display = 'none';
       report('合并完成' + (size ? '，文件约 ' + fmtMB(size) : '') + '。已交给浏览器下载，请在浏览器的下载列表里查看进度（iPhone 在「文件」App →「下载」里）。');
     }).catch(function(e){
-      if (version !== mediaVersion) return;
-      mergeProbe = null;
-      resetMergeBtn();
+      if (!ownsMerge(task)) return;
+      endMergeTask(task);
       if (e && e.code === 'MERGE_NOT_IPHONE') { report(e.message); return; }
       if (humanDone('', e)) { report('下载失败：' + humanMsg(e)); return; }
       report('下载失败：' + (e.message || '网络错误') + '，成品在服务器上保留 1 小时，稍后可重新提交（若服务器空闲会重新合一份）。');
-    }).finally(function(){ clearTimeout(timer); });
+    });
   }
   function startServerMerge(ytUrl, quality, mode, label, onStatus){
     if(activeDownload){ showError('请先继续或取消当前下载任务'); return; }
-    var version = invalidateSave();
+    var task = beginMergeTask();
     setMergeBtn('人机验证中…', true);
     ensureHumanPass().then(function(){
-      if (version === mediaVersion) startServerMergeReady(ytUrl,quality,mode,label,onStatus);
-      else resetMergeBtn();
+      if (ownsMerge(task)) startServerMergeReady(ytUrl,quality,mode,label,onStatus,task);
     }, function(e){
-      resetMergeBtn(); setMergeStatus(e.message || tsNeedMsg()); if(onStatus) onStatus(e.message || tsNeedMsg());
+      if (!ownsMerge(task)) return;
+      endMergeTask(task);
+      var message = e.message || tsNeedMsg();
+      setMergeStatus(message);
+      if (onStatus) onStatus(message);
     });
   }
-  function startServerMergeReady(ytUrl, quality, mode, label, onStatus){
-    var version = mediaVersion;
-    if(mergeTimer){ clearInterval(mergeTimer); mergeTimer = null; }
-    function status(html){
+  function startServerMergeReady(ytUrl, quality, mode, label, onStatus, task){
+    if (!ownsMerge(task)) return;
+    function status(html, ongoing){
+      if (!ownsMerge(task)) return;
+      if (!ongoing) endMergeTask(task);
       setMergeStatus(html);
       if (onStatus) onStatus(html);
     }
     var hq = humanToken();
     if (hq === null) { status(tsNeedMsg()); return; }
     setMergeBtn('正在提交合并任务…', true);
-    status('已提交，服务器正在解析 ' + label + '…请不要关闭页面，约几分钟。');
+    status('已提交，服务器正在解析 ' + label + '…请不要关闭页面，约几分钟。', true);
+    if (!ownsMerge(task)) return;
+    // POST 可能已经消费一次性令牌。即使切换了媒体，也先结算验证，再判断是否能更新界面。
     fetch('/api/yt1080-start?url=' + encodeURIComponent(ytUrl) + '&quality=' + encodeURIComponent(quality) + '&mode=' + encodeURIComponent(mode), { method: 'POST', headers: hq ? { 'X-Turnstile-Token': hq } : {} })
-      .then(function(r){ return r.text().then(function(t){ var j; try { j = JSON.parse(t); } catch(e){ if (hq) { resetParseTs(); hq = ''; } throw new Error('服务器返回异常（HTTP ' + r.status + '），请稍后重试'); } return { status: r.status, body: j, used: r.headers.get('X-Human-Token') === 'used' }; }); })
+      .then(function(r){ return r.text().then(function(t){
+        var j;
+        try { j = JSON.parse(t); }
+        catch(e){ throw new Error('服务器返回异常（HTTP ' + r.status + '），请稍后重试'); }
+        return { status: r.status, body: j, used: r.headers.get('X-Human-Token') === 'used' };
+      }); })
       .then(function(res){
         var j = res.body || {};
-        if (humanDone(hq, j, res.used)) { hq = ''; resetMergeBtn(); status(humanMsg(j)); return; }
+        var rejected = humanDone(hq, j, res.used, !ownsMerge(task));
         hq = '';
-        if(!j.ok){
-          resetMergeBtn();
+        if (!ownsMerge(task)) return;
+        if (rejected) { status(humanMsg(j)); return; }
+        if(!j.ok || res.status >= 400 || !j.job_id){
           if (j.code === 'QUEUE_FULL' || j.code === 'MERGE_RATE_LIMIT') {
             status('提交失败：' + (j.error || '当前排队已满，请稍后再试。'));
             return;
@@ -1399,62 +1447,53 @@ var deviceId = (function(){
           status('提交失败：' + (j.error || '服务器异常') + tail);
           return;
         }
-        if (version !== mediaVersion) { resetMergeBtn(); return; }
-        var jobId = j.job_id, started = Date.now(), filename = '';
-        status('合并中…已等 0 秒（服务器正在下载 ' + label + '并合并）。');
-        var poll = mergeTimer = setInterval(function(){
+        var jobId = j.job_id, started = Date.now(), checking = false;
+        status('合并中…已等 0 秒（服务器正在下载 ' + label + '并合并）。', true);
+        if (!ownsMerge(task)) return;
+        task.poll = setInterval(function(){
+          if (!ownsMerge(task)) { endMergeTask(task); return; }
           var elapsed = Math.floor((Date.now() - started) / 1000);
           if(elapsed > 900){
-            clearInterval(mergeTimer); mergeTimer = null;
-            resetMergeBtn();
             status('超时（超过 15 分钟）：服务器任务可能仍在跑，请稍后再重新提交。');
             return;
           }
-          fetch('/api/yt1080-status?id=' + encodeURIComponent(jobId))
-            .then(function(r){ return r.text().then(function(t){ try { return JSON.parse(t); } catch(e){ throw new Error('服务器返回异常，请稍后重试'); } }); })
+          if (checking) return;
+          checking = true;
+          fetch('/api/yt1080-status?id=' + encodeURIComponent(jobId), {signal:task.controller.signal})
+            .then(function(r){ return r.text().then(function(t){
+              var result = JSON.parse(t);
+              if (r.status >= 400 && result.ok) return {ok:false, error:'HTTP ' + r.status};
+              return result;
+            }); })
             .then(function(s){
-              if (poll !== mergeTimer) return;
-              if(!s.ok && s.code === 'MERGE_NOT_IPHONE'){
-                clearInterval(mergeTimer); mergeTimer = null;
-                resetMergeBtn();
-                status(s.error);
+              // 已在途的合法完成响应仍可记入历史，不能接管新媒体的按钮或保存流程。
+              if (s.ok && s.status === 'done') {
+                var filename = s.filename || 'youtube_1080p.mp4';
+                saveHistory({ jobId: jobId, filename: filename, size: s.size || 0, label: label, time: new Date().toLocaleString() });
+                if (!ownsMerge(task)) return;
+                status('合并完成（' + fmtMB(s.size || 0) + '），正在下载…已记入合并历史，1 小时内可从历史重下。', true);
+                if (ownsMerge(task)) downloadMerged(jobId, filename, onStatus);
                 return;
               }
-              if(!s.ok){
-                clearInterval(mergeTimer); mergeTimer = null;
-                resetMergeBtn();
+              if (!ownsMerge(task)) return;
+              if(!s.ok && s.code === 'MERGE_NOT_IPHONE'){
+                status(s.error);
+              } else if(!s.ok){
                 var down = s.code === 'MERGE_ORIGIN_DOWN' || /连不上|内部出错/.test(s.error || '');
                 status('查询失败：' + (s.error || '服务器异常') + (down ? '\n合并服务器连不上，请稍后再试。' : '，请重新提交。'));
-                return;
-              }
-              if(s.status === 'done'){
-                clearInterval(mergeTimer); mergeTimer = null;
-                filename = s.filename || 'youtube_1080p.mp4';
-                saveHistory({ jobId: jobId, filename: filename, size: s.size || 0, label: label, time: new Date().toLocaleString() });
-                if (version !== mediaVersion) {
-                  resetMergeBtn();
-                  status('合并完成，已记入合并历史，可从历史下载。');
-                  return;
-                }
-                status('合并完成（' + fmtMB(s.size || 0) + '），正在下载…已记入合并历史，1 小时内可从历史重下。');
-                downloadMerged(jobId, filename, onStatus);
               } else if(s.status === 'error'){
-                clearInterval(mergeTimer); mergeTimer = null;
-                resetMergeBtn();
                 status('合并失败：' + (s.error || '服务器异常') + '。请稍后重新提交。');
               } else {
-                status('合并中…已等 ' + fmtElapsed(elapsed) + '（服务器正在下载并合并，页面不要关）。');
+                status('合并中…已等 ' + fmtElapsed(elapsed) + '（服务器正在下载并合并，页面不要关）。', true);
               }
             })
             .catch(function(){
-              if (poll !== mergeTimer) return;
-              status('合并中…已等 ' + fmtElapsed(elapsed) + '（刚才查询断了一下，继续等）。');
-            });
+              status('合并中…已等 ' + fmtElapsed(elapsed) + '（刚才查询断了一下，继续等）。', true);
+            }).finally(function(){ checking = false; });
         }, 10000);
       })
       .catch(function(e){
-        resetMergeBtn();
-        if (hq) { resetParseTs(); hq = ''; }
+        if (hq) { resetParseTs(hq); hq = ''; }
         status('提交失败：' + (e.message || '网络错误') + '\n合并服务器可能连不上，请稍后再试。');
       });
   }
