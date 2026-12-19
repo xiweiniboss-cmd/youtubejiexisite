@@ -350,3 +350,197 @@ test('HTTP failure claiming completion cannot add history or open a download',as
   assert.equal(p.calls.length,2);
   assert.match(p.status.textContent,/查询失败/);
 });
+
+function cardPage() {
+  const p=setup(), children=[];
+  runInNewContext(section('  function offerServerMerge(', '  function resLabel('),p.c);
+  Object.assign(p.get('mergeQuality'),{value:'1080|merged',selectedIndex:0,options:[{text:'1080P'}]});
+  const button=p.c.offerServerMerge({appendChild:el=>children.push(el)},{videoId:'A'});
+  const hint=children[1];
+  // Track transitions as well as the final state across the probe and download.
+  const changes=[];
+  let disabled=false;
+  Object.defineProperty(button,'disabled',{
+    get:()=>disabled,
+    set(value){ if (value!==disabled) changes.push(value); disabled=value; }
+  });
+  async function poll() {
+    button.click();
+    await flush();
+    p.calls.at(-1).resolve(Response.json({ok:true,job_id:'A'}));
+    await flush();
+    await p.advance(10000);
+    const call=p.calls.at(-1);
+    assert.equal(call.url,'/api/yt1080-status?id=A');
+    return call;
+  }
+  async function probe() {
+    const call=await poll();
+    call.resolve(Response.json({ok:true,status:'done',filename:'A.mp4',size:2048}));
+    await flush();
+    assert.equal(p.calls.at(-1).url,'/api/yt1080-file?id=A');
+    return p.calls.at(-1);
+  }
+  return {p,button,hint,changes,poll,probe};
+}
+
+test('history download replaces a card merge and the same card can submit again',async()=>{
+  const {p,button,poll}=cardPage(), old=await poll();
+  assert.equal(button.disabled,true);
+  p.c.saveHistory({jobId:'H',filename:'H.mp4',label:'history'});
+  const history={getAttribute:()=> '0'};
+  p.get('mergeHistoryPanel').querySelectorAll=selector=>selector==='[data-hist-dl]'?[history]:[];
+  p.c.renderHistory();
+  history.onclick();
+  await flush();
+  assert.ok(old.init.signal.aborted);
+  assert.equal(p.calls.at(-1).url,'/api/yt1080-file?id=H');
+  p.calls.at(-1).resolve(response());
+  await flush();
+  p.downloads[0].resolve({size:2048,type:'video/mp4'});
+  await flush();
+  assert.equal(p.c._pendingFile.name,'H.mp4');
+  assert.equal(p.btn.disabled,false);
+  assert.equal(button.disabled,false);
+  p.click('close');
+  button.click();
+  await flush();
+  assert.equal(p.calls.length,4);
+  assert.match(p.calls[3].url,/yt1080-start/);
+  const before=p.snapshot();
+  old.resolve(Response.json({ok:true,status:'done',filename:'A.mp4'}));
+  await flush();
+  assert.equal(p.c.loadHistory().length,2);
+  assert.equal(button.disabled,true);
+  assert.deepEqual(p.snapshot(),before);
+  assert.equal(p.calls.length,4);
+  p.hide();
+});
+
+test('an active download refuses a card click without ever locking the card',async()=>{
+  const {p,button,changes}=cardPage(), errors=[];
+  p.c.showError=msg=>errors.push(msg);
+  const control=p.c.beginDownload();
+  button.click();
+  await flush();
+  assert.match(errors[0],/当前下载/);
+  assert.equal(p.c.activeDownload,control);
+  assert.equal(p.calls.length,0);
+  p.c.finishDownload(control);
+  assert.deepEqual(changes,[]);
+  button.click();
+  await flush();
+  assert.equal(button.disabled,true);
+  assert.equal(p.calls.length,1);
+  p.hide();
+});
+
+for (const outcome of ['success','failure','cancel','pagehide']) test('card stays locked through automatic file handoff: '+outcome,async()=>{
+  const {p,button,changes,probe}=cardPage(), call=await probe();
+  assert.equal(button.disabled,true);
+  call.resolve(response());
+  await flush();
+  assert.deepEqual(changes,[true]);
+  const dl=p.downloads[0];
+  if (outcome==='success') dl.resolve({size:2048,type:'video/mp4'});
+  if (outcome==='failure') dl.reject(Error('offline'));
+  if (outcome==='cancel') {
+    dl.control.cancel=()=>dl.reject(Error('cancelled'));
+    p.get('dlCancel').click();
+  }
+  if (outcome==='pagehide') p.hide();
+  await flush();
+  assert.equal(p.c.activeDownload,null);
+  assert.equal(p.btn.disabled,false);
+  assert.deepEqual(changes,[true,false]);
+  assert.equal(p.boxes.length,outcome==='success'?1:0);
+  if (outcome==='pagehide') {
+    button.click();
+    await flush();
+    const before=p.snapshot();
+    dl.reject(Error('late failure'));
+    await flush();
+    assert.deepEqual(p.snapshot(),before);
+    assert.equal(button.disabled,true);
+    p.hide();
+  }
+});
+
+test('card unlocks when the in-page download controller cannot start',async()=>{
+  const {p,button,changes,probe}=cardPage(), call=await probe();
+  p.c.window.YTFetch.createControl=()=>{throw Error('controller unavailable');};
+  call.resolve(response());
+  await flush();
+  assert.equal(p.c.activeDownload,null);
+  assert.equal(p.btn.disabled,false);
+  assert.equal(p.downloads.length,0);
+  assert.equal(p.timers.size,0);
+  assert.deepEqual(changes,[true,false]);
+  button.click();
+  await flush();
+  assert.match(p.calls.at(-1).url,/yt1080-start/);
+  p.hide();
+});
+
+test('card unlocks after handing a small file to the browser without the save component',async()=>{
+  const {p,changes,probe}=cardPage(), call=await probe();
+  p.c.window.JxVideoSave=undefined;
+  call.resolve(response());
+  await flush();
+  assert.deepEqual(p.links,['/api/yt1080-file?id=A']);
+  assert.equal(p.downloads.length,0);
+  assert.equal(p.btn.disabled,false);
+  assert.deepEqual(changes,[true,false]);
+  await p.advance(2000);
+  assert.equal(p.timers.size,0);
+});
+
+for (const stage of ['verification','submission','poll timeout','probe timeout']) test('card unlocks for retry after '+stage,async()=>{
+  const {p,button,hint,changes,poll,probe}=cardPage();
+  if (stage==='verification') {
+    p.c.ensureHumanPass=async()=>{throw Error('challenge failed');};
+    button.click();
+    await flush();
+    p.c.ensureHumanPass=async()=>{};
+  } else if (stage==='submission') {
+    button.click();
+    await flush();
+    p.calls[0].resolve(Response.json({ok:false,error:'busy'},{status:503}));
+    await flush();
+  } else if (stage==='poll timeout') {
+    await poll();
+    await p.advance(910000);
+  } else {
+    await probe();
+    await p.advance(45000);
+  }
+  assert.match(hint.textContent,/challenge failed|busy|超时/);
+  assert.deepEqual(changes,[true,false]);
+  assert.equal(p.btn.disabled,false);
+  assert.equal(p.intervals.size+p.timers.size,0);
+  const count=p.calls.length;
+  button.click();
+  await flush();
+  assert.equal(p.calls.length,count+1);
+  assert.equal(button.disabled,true);
+  p.hide();
+});
+
+test('late submission cannot unlock a new task on the same card or replace its hint',async()=>{
+  const {p,button,hint,changes}=cardPage();
+  button.click();
+  await flush();
+  p.c.clearMedia();
+  assert.equal(button.disabled,false);
+  p.setToken('B-token');
+  button.click();
+  await flush();
+  const before=p.snapshot(), text=hint.textContent;
+  p.calls[0].resolve(Response.json({ok:false,code:'HUMAN_FAILED'},{status:403}));
+  await flush();
+  assert.deepEqual(changes,[true,false,true]);
+  assert.deepEqual(p.snapshot(),before);
+  assert.equal(hint.textContent,text);
+  assert.equal(p.c.humanToken(),'B-token');
+  p.hide();
+});
