@@ -140,7 +140,24 @@ window.YTFetch = (function(){
     var date=res.headers.get('Last-Modified');
     return date && date.length<=64 && Number.isFinite(Date.parse(date)) ? {name:'Last-Modified',value:date} : null;
   }
+  function measure(kind, ms) {
+    try { window.JxVideoSave?.report?.(kind, ms); } catch {}
+  }
+  // An audio/video pair has two independent transfers and one final save.
   async function getProxy(proxyUrl, type, onProg, control){
+    var started=Date.now();
+    try {
+      var blob=await readStream(proxyUrl,type,onProg,control);
+      measure('ready',Date.now()-started);
+      return blob;
+    } catch(e){
+      var cancelled=e?.code==='DOWNLOAD_CANCELLED';
+      if(!cancelled) window.JxParseFetch?.invalidate?.();
+      measure(cancelled ? 'cancel' : 'failed',Date.now()-started);
+      throw e;
+    }
+  }
+  async function readStream(proxyUrl, type, onProg, control){
     control=control || createControl(); onProg=onProg || function(){};
     var got=0, total=null, identity=null, known=false, ranged=false, slots=[];
     // 先验证响应范围和文件标识，再用空闲并发槽预取后续分段。
@@ -170,6 +187,7 @@ window.YTFetch = (function(){
         try {
           var headers={Range:'bytes='+offset+'-'+(job.end===null?'':job.end)};
           if(identity) headers['If-Range']=identity.value;
+          if (job.bytes > 0) measure('retry',0);
           res=await fetch(proxyUrl,{headers:headers,signal:controller.signal,credentials:'same-origin'});
           if(!res.ok) throw await responseError(res);
           var cr=(res.headers.get('Content-Range') || '').match(/^bytes (\d+)-(\d+)\/(\d+)$/);

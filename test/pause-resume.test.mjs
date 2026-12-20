@@ -372,3 +372,23 @@ test('idle requests are aborted and retried at most twice, never left paused',as
   assert.equal(calls,3);
   assert.equal(c.state,'failed');
 });
+
+test('YTFetch tracks a resumed media stream once, separates cancellation and drops stale results on failure',async()=>{
+  const source=origin({breakAt:6});
+  const events=[];
+  let invalidations=0;
+  const context={window:{JxVideoSave:{report:(kind,ms)=>events.push([kind,ms])},JxParseFetch:{invalidate:()=>invalidations++}},
+    fetch:source.fetch,Blob,AbortController,Set,setTimeout,clearTimeout};
+  vm.runInNewContext(frontend,context);
+  const api=context.window.YTFetch;
+  await matches(await api.getProxy('/file'),source.bytes);
+  assert.deepEqual(events.map(e=>e[0]),['retry','ready']);
+  const ctrl=api.createControl();
+  ctrl.cancel();
+  await assert.rejects(api.getProxy('/file',null,null,ctrl));
+  assert.equal(invalidations,0);
+  context.fetch=async()=>new Response('oops',{headers:{'Content-Type':'text/html'}});
+  await assert.rejects(api.getProxy('/file'));
+  assert.deepEqual(events.map(e=>e[0]),['retry','ready','cancel','failed']);
+  assert.equal(invalidations,1);
+});
