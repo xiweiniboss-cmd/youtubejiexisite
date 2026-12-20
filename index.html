@@ -27,7 +27,7 @@
 <link rel="stylesheet" href="/skins.css">
 <link rel="stylesheet" href="/coast.css">
 <script src="/skins.js?v=perf1"></script>
-<script defer src="/video-save.js?v=3"></script>
+<script defer src="/video-save.js?v=5"></script>
 <script defer fetchpriority="high" src="/coast.js?v=perf1"></script>
 <script id="jx-device">
 // 防滥用设备 ID：首次访问时在本机浏览器生成一个随机 UUID，解析时放在请求头 X-Device-Id
@@ -1185,8 +1185,9 @@ var deviceId = (function(){
     if (hq) headers['X-Turnstile-Token'] = hq;
     var hUsed = false;
     const attempt = quotaSync.begin();
-    fetch(apiUrl, { signal: attempt.signal, headers: { ...headers, 'Idempotency-Key': crypto.randomUUID() } })
-      .then(function(r){ hUsed = r.headers.get('X-Human-Token') === 'used'; return r.text().then(function(t){
+    var reusedParse = false;
+    (globalThis.JxParseFetch || fetch)(apiUrl, { signal: attempt.signal, headers: { ...headers, 'Idempotency-Key': crypto.randomUUID() } })
+      .then(function(r){ reusedParse = !!r.headers.get('X-Jx-Reuse'); hUsed = r.headers.get('X-Human-Token') === 'used'; return r.text().then(function(t){
         var ct = r.headers.get('content-type') || '';
         if(!/json/i.test(ct)) throw new Error('服务异常（HTTP ' + r.status + '），请稍后重试');
         const data = JSON.parse(t);
@@ -1205,7 +1206,7 @@ var deviceId = (function(){
         try {
           var el = $('parseCount');
           var n = parseInt(el.textContent, 10);
-          if (!isNaN(n)) el.textContent = n + 1;
+          if (!reusedParse && !isNaN(n)) el.textContent = n + 1;
         } catch(e){}
       })
       .catch(function(e){
