@@ -8,7 +8,7 @@ const source=readFileSync(new URL('../ytmerge.js',import.meta.url),'utf8');
 const frontend=source.slice(source.indexOf('window.YTFetch =')).replace('var CH = 8 * 1024 * 1024, PAR = 3;', 'var CH = 16, PAR = 3;');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 async function until(fn){ for(let i=0;i<1000;i++){ if(fn()) return; await tick(); } assert.fail('condition never reached'); }
-function load(fetch){ const context={window:{},fetch,Blob,AbortController,Set}; vm.runInNewContext(frontend,context); return context.window.YTFetch; }
+function load(fetch){ const context={window:{},fetch,Blob,AbortController,Set,setTimeout,clearTimeout}; vm.runInNewContext(frontend,context); return context.window.YTFetch; }
 function origin(options={}){
   const bytes=Uint8Array.from({length:options.length ?? 96},(_,i)=>i%251);
   const calls=[]; let live=0,max=0,cancels=0;
@@ -311,7 +311,7 @@ test('validated ranges overlap a slow first segment and still assemble in offset
   let release;
   const held = new Promise(resolve => { release = resolve; });
   const starts = [];
-  const context = {window:{},Blob,AbortController,Set,async fetch(url,{headers}){
+  const context = {window:{},Blob,AbortController,Set,setTimeout,clearTimeout,async fetch(url,{headers}){
     const [,a,b] = headers.Range.match(/bytes=(\d+)-(\d+)/);
     const start = +a, end = Math.min(+b,bytes.length-1);
     starts.push(start);
@@ -333,4 +333,42 @@ test('validated ranges overlap a slow first segment and still assemble in offset
     assert.deepEqual(starts,[0,CH,CH*2]);
   } finally { release(); }
   await matches(await result,bytes);
+});
+
+test('no validator means one complete response instead of joining independent parts',async()=>{
+  const o=origin({noValidator:true}), api=load(o.fetch);
+  await matches(await api.getProxy('/file'),o.bytes);
+  assert.deepEqual(o.calls.map(c=>c.range),['bytes=0-15','bytes=0-95']);
+  assert.equal(o.max,1);
+  assert.equal(o.live,0);
+});
+
+test('first range length, ignored range metadata and error pages are checked',async()=>{
+  for (const r of [
+    new Response('xxxx',{status:206,headers:{'Content-Range':'bytes 0-3/4','Content-Length':'5',ETag:'"tag"'}}),
+    new Response('xxxx',{headers:{'Content-Range':'bytes 0-3/4'}}),
+    new Response('<html>',{headers:{'Content-Type':'text/html'}})
+  ]) {
+    const api=load(async()=>r);
+    await assert.rejects(api.getProxy('/file'),e=>['RANGE_INVALID','RANGE_UNSUPPORTED'].includes(e.code));
+    assert.ok(!r.body.locked);
+  }
+});
+
+test('idle requests are aborted and retried at most twice, never left paused',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let calls=0;
+  const api=load((url,{signal})=>new Promise((_,reject)=>{
+    calls++;
+    signal.addEventListener('abort',()=>reject(Error('aborted')));
+  }));
+  const c=api.createControl();
+  const check=assert.rejects(api.getProxy('/file',null,null,c),/长时间没有响应/);
+  for(let i=1;i<=3;i++){
+    await until(()=>calls===i);
+    t.mock.timers.tick(45001);
+  }
+  await check;
+  assert.equal(calls,3);
+  assert.equal(c.state,'failed');
 });

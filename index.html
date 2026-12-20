@@ -27,7 +27,7 @@
 <link rel="stylesheet" href="/skins.css">
 <link rel="stylesheet" href="/coast.css">
 <script src="/skins.js?v=perf1"></script>
-<script defer src="/video-save.js?v=2"></script>
+<script defer src="/video-save.js?v=3"></script>
 <script defer fetchpriority="high" src="/coast.js?v=perf1"></script>
 <script id="jx-device">
 // 防滥用设备 ID：首次访问时在本机浏览器生成一个随机 UUID，解析时放在请求头 X-Device-Id
@@ -682,9 +682,11 @@ var deviceId = (function(){
     var bar = document.getElementById('dlProgBar'), txt = document.getElementById('dlProgTxt');
     document.getElementById('dlProg').style.display = 'block';
     function stage(t, pct){ if (activeDownload !== control) return; txt.textContent = t; if (pct != null) { bar.style.width = pct + '%'; bar.style.opacity = ''; } }
-    var vg = 0, vt = 0, ag = 0, at = 0;
+    var vg = 0, vt = 0, ag = 0, at = 0, nextMergePaint = 0;
     function prog(){
       var tot = vt + at, g = vg + ag;
+      if (g && g !== tot && Date.now() < nextMergePaint) return;
+      nextMergePaint = Date.now() + 80;
       stage('下载画面和声音 ' + (tot ? Math.min(99, Math.floor(g / tot * 100)) + '%（' + fmtMB(g) + ' / ' + fmtMB(tot) + '）' : fmtMB(g)), tot ? Math.round(g / tot * 90) : 5);
     }
     stage(est > MERGE_WARN ? '准备下载…（约 ' + fmtMB(est) + '，较大，合并时请不要切走页面）' : '准备下载…', 0);
@@ -1787,7 +1789,7 @@ const quotaSync = (() => {
   refresh(); start();
 })();
 </script>
-<script src="/ytmerge.js"></script>
+<script src="/ytmerge.js?v=3"></script>
 <script>
 /* ===== 历史解析（localStorage，各站独立 key；只存 原链接/标题/封面/时间） ===== */
 (function(){

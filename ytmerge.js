@@ -49,13 +49,13 @@ window.YTMerge = (function(){
     var ai = await sniffAudio(audio);
     onStage && onStage(ai.aac ? '正在合并音视频…' : '正在合并音视频（声音转成 AAC）…');
     var vExt = await sniffVideoExt(video), aExt = ai.ext;
-    await ff.writeFile('v.' + vExt, new Uint8Array(await video.arrayBuffer()));
-    await ff.writeFile('a.' + aExt, new Uint8Array(await audio.arrayBuffer()));
     var prog = function(e){ onStage && onStage('正在合并音视频… ' + Math.max(0, Math.min(100, Math.round(e.progress * 100))) + '%'); };
     ff.on('progress', prog);
     var aArgs = ai.aac ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '160k', '-ac', '2'];
     var code, data;
     try {
+      await ff.writeFile('v.' + vExt, new Uint8Array(await video.arrayBuffer()));
+      await ff.writeFile('a.' + aExt, new Uint8Array(await audio.arrayBuffer()));
       code = await ff.exec(['-i', 'v.' + vExt, '-i', 'a.' + aExt, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy'].concat(aArgs, ['-movflags', '+faststart', 'out.mp4']));
       if (code !== 0) throw new Error('合并失败（ffmpeg ' + code + '）');
       data = await ff.readFile('out.mp4');
@@ -65,7 +65,7 @@ window.YTMerge = (function(){
       var tmp = ['v.' + vExt, 'a.' + aExt, 'out.mp4'];
       for (var k = 0; k < tmp.length; k++) { try { await ff.deleteFile(tmp[k]); } catch (e) {} }
     }
-    return new Blob([data.buffer], { type: 'video/mp4' });
+    return new Blob([data], { type: 'video/mp4' });
   }
   return { merge: merge, preload: getFF };
 })();
@@ -136,9 +136,9 @@ window.YTFetch = (function(){
   }
   function validator(res){
     var tag=res.headers.get('ETag');
-    if(tag && !/^W\//i.test(tag)) return {name:'ETag',value:tag};
+    if(tag && tag.length<=512 && /^"[\x21\x23-\x7e]+"$/.test(tag)) return {name:'ETag',value:tag};
     var date=res.headers.get('Last-Modified');
-    return date ? {name:'Last-Modified',value:date} : null;
+    return date && date.length<=64 && Number.isFinite(Date.parse(date)) ? {name:'Last-Modified',value:date} : null;
   }
   async function getProxy(proxyUrl, type, onProg, control){
     control=control || createControl(); onProg=onProg || function(){};
@@ -147,14 +147,26 @@ window.YTFetch = (function(){
     var allowParallel;
     var prefixReady = new Promise(function(resolve){ allowParallel = resolve; });
     function progress(){ onProg(got,total || 0); }
+    function watchdog(controller){
+      var timer, next=0, expired=false;
+      function arm(){
+        if(Date.now()<next) return;
+        next=Date.now()+500;
+        clearTimeout(timer);
+        timer=setTimeout(function(){ expired=true; controller.abort(); },45000);
+      }
+      arm();
+      return {arm:arm, stop:function(){ clearTimeout(timer); }, get expired(){return expired;}};
+    }
     async function part(job){
-      var failures=0;
+      var failures=0, single=false;
       while(job.end===null || job.start+job.bytes<=job.end){
         await control.ready();
         var offset=job.start+job.bytes;
         if(known && (job.bytes>0 || (control.revision>0 && got>0)) && !identity) throw error('上游未提供文件校验信息，无法安全续传，请取消后重新下载', 'RESUME_UNSAFE');
         var controller=new AbortController(), reader=null, res=null;
         control.add(controller);
+        var idle=watchdog(controller);
         try {
           var headers={Range:'bytes='+offset+'-'+(job.end===null?'':job.end)};
           if(identity) headers['If-Range']=identity.value;
@@ -162,13 +174,32 @@ window.YTFetch = (function(){
           if(!res.ok) throw await responseError(res);
           var cr=(res.headers.get('Content-Range') || '').match(/^bytes (\d+)-(\d+)\/(\d+)$/);
           var v=validator(res);
+          var length=res.headers.get('Content-Length');
+          if(/^(?:text\/|application\/(?:json|xml|xhtml))/i.test(res.headers.get('Content-Type') || ''))
+            throw error('下载源没有返回媒体文件','RANGE_INVALID');
+          if(length!==null && (!/^\d+$/.test(length) || !Number.isSafeInteger(+length) || +length<=0))
+            throw error('文件长度无效','RANGE_INVALID');
           if(res.status===206){
             if(!cr || ![+cr[1],+cr[2],+cr[3]].every(Number.isSafeInteger) || +cr[1]!==offset || +cr[2]<offset || +cr[2]>=+cr[3] || (job.end!==null && +cr[2]>job.end)) throw error('下载分段范围不一致，已停止以防文件损坏','RANGE_INVALID');
             if(known && total!==+cr[3]) throw error('下载文件已变化，请取消后重新下载','FILE_CHANGED');
-            if(!known){ total=+cr[3]; if(total>CH*512) throw error('文件超过单任务分段上限','DOWNLOAD_TOO_LARGE'); ranged=true; job.end=Math.min(job.end,total-1); }
-            else if(+cr[2]!==job.end) throw error('下载分段不完整，已停止以防文件损坏','RANGE_INVALID');
-          } else if(res.status===200 && offset===0 && !known){
-            total=Number(res.headers.get('Content-Length')) || null;
+            if(!known){
+              if(single && total!==+cr[3]) throw error('文件长度已变化','FILE_CHANGED');
+              total=+cr[3];
+              if(total>CH*512) throw error('文件超过单任务分段上限','DOWNLOAD_TOO_LARGE');
+              // 没有版本标识时，丢弃首段，再用一个响应获取全文件，避免拼接不同版本。
+              if(!v && !single && job.end+1<total){
+                single=true;
+                job.end=total-1;
+                continue;
+              }
+              job.end=Math.min(job.end,total-1);
+              ranged=!single;
+            }
+            if(+cr[2]!==job.end || (length!==null && +length!==job.end-offset+1))
+              throw error('下载分段不完整，已停止以防文件损坏','RANGE_INVALID');
+          } else if(res.status===200 && offset===0 && !known && !res.headers.has('Content-Range')){
+            total=Number(length) || null;
+            if(total>CH*512) throw error('文件超过单任务分段上限','DOWNLOAD_TOO_LARGE');
             ranged=false; job.end=total===null ? null : total-1;
           } else { throw error('服务器未按断点返回文件，无法安全续传，请取消后重新下载','RANGE_UNSUPPORTED'); }
           if(known && identity && res.headers.get(identity.name)!==identity.value) throw error('下载文件校验已变化，请取消后重新下载','FILE_CHANGED');
@@ -182,6 +213,9 @@ window.YTFetch = (function(){
             if(controller.signal.aborted || control.state!=='running') throw error('已暂停','PAUSED');
             if(r.done) break;
             var n=r.value.byteLength;
+            if(!n) continue;
+            idle.arm();
+            if(got+n>CH*512) throw error('文件超过单任务分段上限','DOWNLOAD_TOO_LARGE');
             if(job.end!==null && job.start+job.bytes+n>job.end+1) throw error('下载分段长度错误','RANGE_INVALID');
             job.chunks.push(r.value); job.bytes+=n; got+=n; progress();
             if (allowParallel && job.start === 0 && identity && ranged && total > CH &&
@@ -190,15 +224,18 @@ window.YTFetch = (function(){
               allowParallel = null;
             }
           }
-          if(job.end===null){ job.end=job.start+job.bytes-1; total=job.bytes; progress(); return; }
+          if(job.end===null){ if(!job.bytes) throw error('下载为空','RANGE_INVALID'); job.end=job.start+job.bytes-1; total=job.bytes; progress(); return; }
           if(job.start+job.bytes!==job.end+1) throw error('下载连接提前结束');
           return;
         } catch(e){
           if(control.reason) throw control.reason;
-          if(controller.signal.aborted || control.state==='paused' || control.state==='verifying') continue;
+          if(control.state==='paused' || control.state==='verifying' || (controller.signal.aborted && !idle.expired)) continue;
+          if(idle.expired) e=error('连接长时间没有响应，请检查网络');
+          if(job.end!==null && job.start+job.bytes>job.end) throw e;
           if(/^HUMAN_/.test(e.code || '')){ control.expired(e); continue; }
           if(e.code || ++failures>=3) throw e;
         } finally {
+          idle.stop();
           if(reader){ control.unreader(reader); try{ await reader.cancel(); }catch(e){} try{ reader.releaseLock(); }catch(e){} }
           else if(res && res.body){ try{ await res.body.cancel(); }catch(e){} }
           controller.abort(); control.remove(controller);
