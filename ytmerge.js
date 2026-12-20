@@ -132,7 +132,12 @@ window.YTFetch = (function(){
   async function responseError(res){
     var msg='HTTP '+res.status, code=res.status===416 ? 'RANGE_NOT_SATISFIABLE' : '';
     try { var j=JSON.parse(await res.text()); if(j.error) msg=String(j.error); if(j.code) code=String(j.code); } catch(e){}
-    return error(msg,code);
+    const e=error(msg,code);
+    if([401,403,410].includes(res.status) && !/^HUMAN_/.test(code)) {
+      e.mediaExpired=true;
+      if(!e.code)e.code='MEDIA_EXPIRED';
+    }
+    return e;
   }
   function validator(res){
     var tag=res.headers.get('ETag');
@@ -152,7 +157,7 @@ window.YTFetch = (function(){
       return blob;
     } catch(e){
       var cancelled=e?.code==='DOWNLOAD_CANCELLED';
-      if(!cancelled) window.JxParseFetch?.invalidate?.();
+      if(!cancelled) window.JxParseFetch?.invalidate?.(!!e.mediaExpired);
       measure(cancelled ? 'cancel' : 'failed',Date.now()-started);
       throw e;
     }
@@ -270,7 +275,10 @@ window.YTFetch = (function(){
         async function worker(){ while(jobs.length){ var job=jobs.shift(); await part(job); } }
         // 首段占用一个槽位，完成后继续处理队列。合并前须等待所有分段。
         var ws = [firstDone.then(worker)];
-        for (var i=1; i<PAR && jobs.length; i++) ws.push(worker());
+        const net=window.navigator?.connection;
+        const concurrency=net?.saveData || ['slow-2g','2g','3g'].includes(net?.effectiveType) ||
+          (net?.downlink>0 && net.downlink<2) ? 1 : PAR;
+        for (var i=1; i<concurrency && jobs.length; i++) ws.push(worker());
         await Promise.all(ws);
       }
       var flat=[]; slots.forEach(function(j){ for (var chunk of j.chunks) flat.push(chunk); j.chunks=[]; });

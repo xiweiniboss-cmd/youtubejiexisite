@@ -392,3 +392,16 @@ test('YTFetch tracks a resumed media stream once, separates cancellation and dro
   assert.deepEqual(events.map(e=>e[0]),['retry','ready','cancel','failed']);
   assert.equal(invalidations,1);
 });
+
+test('expired media is not retried, transport errors do not unlock a renewal',async()=>{
+  for(const status of [401,403,410,500]){
+    const invalidations=[];
+    let requests=0;
+    const context={window:{JxParseFetch:{invalidate:expired=>invalidations.push(expired)}},
+      fetch:async()=>{requests++;return new Response('',{status});},Blob,AbortController,Set,setTimeout,clearTimeout};
+    vm.runInNewContext(frontend,context);
+    await assert.rejects(context.window.YTFetch.getProxy('/video'));
+    assert.deepEqual(invalidations,[status!==500]);
+    assert.equal(requests,status===500?3:1);
+  }
+});

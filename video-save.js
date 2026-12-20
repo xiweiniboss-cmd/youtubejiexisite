@@ -435,10 +435,11 @@
   // One exact input in this document only. No storage, credentials, verification
   // headers, failure receipts or quota responses are replayed.
   let recent, recovery, recoveryButton;
-  const inputBox=()=>document.getElementById?.('urlInput') || document.getElementById?.('input');
+  const inputBox=()=>document.getElementById?.('urlInput') || document.getElementById?.('linkInput') || document.getElementById?.('input');
   const parseButton=()=>document.getElementById?.('parseBtn') || document.getElementById?.('btnParse') || document.getElementById?.('goBtn');
   function clearRecovery(){
     clearTimeout(recovery?.timer);
+    recovery?.box?.removeEventListener?.('input',clearRecovery);
     recovery=undefined;
     recoveryButton?.remove();
     recoveryButton=undefined;
@@ -449,7 +450,10 @@
     if(!expired || !recovery || recovery.until<=Date.now())return;
     recovery.expired=true;
     const button=parseButton();
-    if(!button || recoveryButton || recovery.value!==inputBox()?.value)return;
+    const box=inputBox();
+    if(!button || recoveryButton || !box || recovery.value!==box.value)return;
+    box.addEventListener?.('input',clearRecovery,{once:true});
+    recovery.box=box;
     const notice=recoveryButton=document.createElement('button');
     notice.className='btn';notice.type='button';
     notice.textContent='下载地址失效，刷新原任务（一次免扣本站次数）';
