@@ -27,7 +27,7 @@
 <link rel="stylesheet" href="/skins.css">
 <link rel="stylesheet" href="/coast.css">
 <script src="/skins.js?v=perf1"></script>
-<script defer src="/video-save.js?v=6"></script>
+<script defer src="/video-save.js?v=7"></script>
 <script defer fetchpriority="high" src="/coast.js?v=perf1"></script>
 <script id="jx-device">
 // 防滥用设备 ID：首次访问时在本机浏览器生成一个随机 UUID，解析时放在请求头 X-Device-Id
@@ -474,6 +474,7 @@ var deviceId = (function(){
     });
     // Keep ordinary downloads next to their quality selector.
     document.getElementById('resList')?.after?.(document.getElementById('dlProg'), document.getElementById('saveBtn'));
+    control.taskStarted=Date.now();
     control.mediaVersion = mediaVersion;
     activeDownload=control;
     document.getElementById('dlResumeHint').textContent='暂停保留当前页面内已下载的部分；不要刷新或关闭页面。合并处理阶段不能暂停。';
@@ -485,6 +486,10 @@ var deviceId = (function(){
     return control;
   }
   function finishDownload(control){
+    if(control.taskStarted!=null) {
+      window.JxVideoSave?.taskResult?.(control.reason?.code==='DOWNLOAD_CANCELLED'?'cancel':control.reason?'failed':'ready',control.taskStarted);
+      control.taskStarted=null;
+    }
     control.finish();
     if(activeDownload===control){
       releaseCardButton(control);
@@ -1191,7 +1196,7 @@ var deviceId = (function(){
     const attempt = quotaSync.begin();
     var reusedParse = false;
     (globalThis.JxParseFetch || fetch)(apiUrl, { signal: attempt.signal, headers: { ...headers, 'Idempotency-Key': crypto.randomUUID() } })
-      .then(function(r){ reusedParse = !!r.headers.get('X-Jx-Reuse'); hUsed = r.headers.get('X-Human-Token') === 'used'; return r.text().then(function(t){
+      .then(function(r){ reusedParse = !!(r.headers.get('X-Jx-Reuse') || r.headers.get('X-Jx-Refreshed')); hUsed = r.headers.get('X-Human-Token') === 'used'; return r.text().then(function(t){
         var ct = r.headers.get('content-type') || '';
         if(!/json/i.test(ct)) throw new Error('服务异常（HTTP ' + r.status + '），请稍后重试');
         const data = JSON.parse(t);
@@ -1399,6 +1404,7 @@ var deviceId = (function(){
       var size = mergedSizeOf(res);
       try { res.body?.cancel()?.catch(function(){}); } catch(e){}
       // 单次下载服务器最多放 10 分钟（MERGE_READ_POLICY.streamMs）：100 MB 以上或大小未知，走页面内可「继续下载」的老路
+      if (size > MERGED_NATIVE_MAX && window.JxVideoSave?.large?.('/api/yt1080-file?id='+encodeURIComponent(jobId),mergedName(filename,'video/mp4'))) {resetMergeBtn();return;}
       if (!size || size > MERGED_NATIVE_MAX) return downloadMergedInPage(jobId, filename, report);
       // 保留原来的暂停、重试和文件校验。组件不可用时仍能用原生链接下载。
       if (window.JxVideoSave) return downloadMergedInPage(jobId, filename, report);
@@ -1600,7 +1606,7 @@ const quotaSync = (() => {
   }
 
   // 规范链接与原链接可串行各用 25 秒，另留验证、结算及下载票据签发时间。
-  const parseTimeoutMs = 80000;
+  const parseTimeoutMs = 55000;
 
   // 仅在本地校验和人机验证通过后创建。读完响应体之前，结算结果仍未知。
   function begin(controller = new AbortController()) {

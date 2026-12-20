@@ -71,7 +71,7 @@ async function page(t, initial = counts(1), time = '12:00:00') {
   });
 }
 
-const parseTimeoutMs = 80000;
+const parseTimeoutMs = 55000;
 const getQuota = 'GET /api/parse-quota';
 const parse = 'GET /api/parse';
 function pending({ signal }) {
