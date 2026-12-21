@@ -27,7 +27,7 @@
 <link rel="stylesheet" href="/skins.css">
 <link rel="stylesheet" href="/coast.css">
 <script src="/skins.js?v=perf1"></script>
-<script defer src="/video-save.js?v=8"></script>
+<script defer src="/video-save.js?v=9"></script>
 <script defer fetchpriority="high" src="/coast.js?v=perf1"></script>
 <script id="jx-device">
 // 防滥用设备 ID：首次访问时在本机浏览器生成一个随机 UUID，解析时放在请求头 X-Device-Id
@@ -340,7 +340,7 @@ var deviceId = (function(){
     hideError();
     if(navigator.clipboard && navigator.clipboard.readText){
       navigator.clipboard.readText().then(function(t){
-        if(t && t.trim()){ urlInput.value = t.trim(); }
+        if(t && t.trim()){ urlInput.value = t.trim(); globalThis.JxParseFetch?.edited?.(); }
         else showError('剪贴板是空的，请先去 YouTube App 复制分享链接');
       }).catch(function(){
         showError('无法读取剪贴板，请手动长按输入框粘贴（iPhone 请允许 Safari 访问剪贴板）');
@@ -474,6 +474,7 @@ var deviceId = (function(){
     });
     // Keep ordinary downloads next to their quality selector.
     document.getElementById('resList')?.after?.(document.getElementById('dlProg'), document.getElementById('saveBtn'));
+    control.notifyDownload=window.JxParseFetch?.download?.();
     control.taskStarted=Date.now();
     control.mediaVersion = mediaVersion;
     activeDownload=control;
@@ -1180,7 +1181,25 @@ var deviceId = (function(){
   parseBtn.addEventListener('click', function(){ if (!activeDownload) clearMedia(); });
   parseBtn.onclick = function(){
     if(activeDownload){ showError('请先完成或取消当前下载任务'); return; }
-    var text = urlInput.value.trim();
+    if (parseBtn.disabled) return;
+    const text = urlInput.value.trim();
+    if (!text) return parseCore(text);
+    const op = globalThis.JxParseFetch?.begin?.(text);
+    if (op === null) return;
+    tsPassUntil = 0;
+    retireParseTs();
+    hideError();
+    setParseBtn('人机验证中…', true);
+    humanReady().then(function(){
+      resetParseBtn();
+      if (activeDownload || (op && !op.current())) { retireParseTs(); return; }
+      return parseCore(text, op);
+    }, function(e){
+      resetParseBtn();
+      showError(String((e && e.message) || tsNeedMsg()));
+    }).finally(function(){ op?.finish(); });
+  };
+  function parseCore(text, op){
     hideError();
     resultBox.style.display = 'none';
     if(!text){ showError('请先粘贴 YouTube 分享链接'); return; }
@@ -1195,7 +1214,7 @@ var deviceId = (function(){
     var hUsed = false;
     const attempt = quotaSync.begin();
     var reusedParse = false;
-    (globalThis.JxParseFetch || fetch)(apiUrl, { signal: attempt.signal, headers: { ...headers, 'Idempotency-Key': crypto.randomUUID() } })
+    return (op ? op.fetch : fetch)(apiUrl, { signal: attempt.signal, headers: { ...headers, 'Idempotency-Key': crypto.randomUUID() } })
       .then(function(r){ reusedParse = !!(r.headers.get('X-Jx-Reuse') || r.headers.get('X-Jx-Refreshed')); hUsed = r.headers.get('X-Human-Token') === 'used'; return r.text().then(function(t){
         var ct = r.headers.get('content-type') || '';
         if(!/json/i.test(ct)) throw new Error('服务异常（HTTP ' + r.status + '），请稍后重试');
@@ -1208,6 +1227,7 @@ var deviceId = (function(){
         resetParseBtn();
         retireParseTs();
         var hRejected = humanDone(hq, data, hUsed); hq = '';
+        if (op && !op.current()) return;
         if(!data.ok) throw new Error(hRejected ? humanMsg(data) : (data.error || '解析失败'));
         renderResult(data);
         try { if (window.JiexiHistory) window.JiexiHistory.add({ url: text, title: data.title, cover: data.cover }); } catch(e){}
@@ -1227,20 +1247,7 @@ var deviceId = (function(){
           msg = '服务暂时不可用，请稍后重试';
         showError('解析失败：' + msg);
       }).finally(attempt.finish);
-  };
-  (function(){
-    var parseCore = parseBtn.onclick;
-    parseBtn.onclick = function(){
-      if(activeDownload){ showError('请先完成或取消当前下载任务'); return; }
-      if (parseBtn.disabled) return;
-      if (!urlInput.value.trim()) return parseCore();
-      tsPassUntil = 0;
-      retireParseTs();
-      hideError();
-      setParseBtn('人机验证中…', true);
-      humanReady().then(function(){ resetParseBtn(); parseCore(); }, function(e){ resetParseBtn(); showError(String((e && e.message) || tsNeedMsg())); });
-    };
-  })();
+  }
 
   // 1080P 带声音：经 Pages Worker 中转到 EC2，EC2 用 yt-dlp 取流 + ffmpeg 合并。
   // EC2 任务是异步的：提交后每 10 秒轮询一次状态，done 后再下载成品。
@@ -1801,7 +1808,7 @@ const quotaSync = (() => {
   refresh(); start();
 })();
 </script>
-<script src="/ytmerge.js?v=5"></script>
+<script src="/ytmerge.js?v=6"></script>
 <script>
 /* ===== 历史解析（localStorage，各站独立 key；只存 原链接/标题/封面/时间） ===== */
 (function(){

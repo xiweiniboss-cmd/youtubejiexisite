@@ -4456,7 +4456,8 @@ const app = {
     // 人机验证门禁（只拦解析类接口；状态 / 统计 / 静态文件不拦）
     if (HUMAN_PATHS.has(url.pathname)) {
       const gate = await checkHuman(request, env);
-      if (gate.response) return gate.response;
+      if (gate.response) return url.pathname === '/api/parse'
+        ? mediaUnconsumed(request, gate.response) : gate.response;
       return withSetCookie(await routeHumanGated(url.pathname, request, env, ctx), gate.setCookie, gate.tokenUsed);
     }
     if (url.pathname === '/api/yt1080-status') return handleYt1080Status(request, env);
@@ -4663,6 +4664,16 @@ async function mediaRanking(env,site,routes) {
   finally {clearTimeout(timer);}
 }
 
+// Only call on a verification rejection BEFORE mediaTask. Never infer this
+// from the HTTP status of an admission, storage or upstream failure.
+function mediaUnconsumed(request, response) {
+  if (request.headers.has('X-Jx-Renew')) {
+    response.headers.set('X-Jx-Renew-State','unconsumed');
+    response.headers.set('Cache-Control','private, no-store');
+  }
+  return response;
+}
+
 // Single-use recovery after a successful, fully authenticated parse. Only opaque
 // digests are stored. No renewal creates a successor ticket or retries on its own.
 async function mediaTask(request,env,ctx,site,input) {
@@ -4688,16 +4699,21 @@ async function mediaTask(request,env,ctx,site,input) {
   }
   return {renew, async finish(response) {
     mediaSample(env,ctx,site,renew?'refreshed':'parsed',true,start);
-    if (renew) response.headers.set('X-Jx-Refreshed','1');
+    if (renew) {
+      response.headers.set('X-Jx-Refreshed','1');
+      response.headers.set('X-Jx-Server-Time',String(Date.now()));
+    }
     if(!enabled || renew || !response.ok) return response;
     try {
       const id=crypto.randomUUID();
       const expiration=Math.min(Date.now()+60*60000,(day+1)*86400000-28800000);
       const key=await digest(id);
       const ticket=await db.prepare('INSERT INTO media_guard(k,exp) VALUES(?,?) RETURNING k').bind(key,expiration).first();
-      if(ticket?.k===key) {
+      const now=Date.now();
+      if(ticket?.k===key && now<expiration) {
+        response.headers.set('X-Jx-Server-Time',String(now));
         response.headers.set('X-Jx-Renew',id);
-        response.headers.set('X-Jx-Valid-For',String(Math.max(0,expiration-Date.now())));
+        response.headers.set('X-Jx-Valid-For',String(expiration-now));
         response.headers.set('Cache-Control','private, no-store');
       }
     } catch { /* Keep the completed result even if optional renewal is unavailable. */ }

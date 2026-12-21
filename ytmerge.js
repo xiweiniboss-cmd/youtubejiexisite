@@ -151,13 +151,17 @@ window.YTFetch = (function(){
   // An audio/video pair has two independent transfers and one final save.
   async function getProxy(proxyUrl, type, onProg, control){
     var started=Date.now();
+    var notify=control?.notifyDownload || window.JxParseFetch?.download?.();
     try {
       var blob=await readStream(proxyUrl,type,onProg,control);
       measure('ready',Date.now()-started);
       return blob;
     } catch(e){
       var cancelled=e?.code==='DOWNLOAD_CANCELLED';
-      if(!cancelled) window.JxParseFetch?.invalidate?.(!!e.mediaExpired);
+      if(!cancelled) {
+        if(notify) notify(e.mediaExpired ? 'expired' : 'failed');
+        else window.JxParseFetch?.invalidate?.(!!e.mediaExpired);
+      }
       measure(cancelled ? 'cancel' : 'failed',Date.now()-started);
       throw e;
     }
