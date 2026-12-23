@@ -27,7 +27,7 @@
 <link rel="stylesheet" href="/skins.css">
 <link rel="stylesheet" href="/coast.css">
 <script src="/skins.js?v=perf1"></script>
-<script defer src="/video-save.js?v=9"></script>
+<script defer src="/video-save.js?v=10"></script>
 <script defer fetchpriority="high" src="/coast.js?v=perf1"></script>
 <script id="jx-device">
 // 防滥用设备 ID：首次访问时在本机浏览器生成一个随机 UUID，解析时放在请求头 X-Device-Id
@@ -273,7 +273,7 @@ function jxParseHeaders(h) {
     <div id="mediaBox"></div>
     <div id="resList"></div>
     <div class="dlprog" id="dlProg">
-      <div class="track"><div class="bar" id="dlProgBar"></div></div>
+      <div class="track jx-track"><div class="bar jx-fill" role="progressbar" aria-label="下载进度" id="dlProgBar"></div></div>
       <div class="txt" id="dlProgTxt" aria-live="polite">准备下载</div>
       <div id="dlControls" style="display:none;margin-top:10px">
         <button type="button" class="btn" id="dlPause">暂停下载</button>
@@ -454,6 +454,7 @@ var deviceId = (function(){
   function beginDownload(){
     if(activeDownload){ showError('已有下载任务，请先继续或取消当前任务'); return null; }
     invalidateSave();
+    document.getElementById('dlProgBar').toggleAttribute?.('data-paused', false);
     var control=window.YTFetch.createControl({
       beforeResume:ensureHumanPass,
       onHumanExpired:function(e){ humanDone('',e); },
@@ -467,6 +468,8 @@ var deviceId = (function(){
         var button=document.getElementById('dlPause');
         button.disabled=(state==='running' && !control.resumable) || state==='verifying' || state==='done' || state==='failed';
         button.textContent=state==='paused' ? '继续下载' : state==='verifying' ? '正在重新验证…' : '暂停下载';
+        var bar = document.getElementById('dlProgBar');
+        bar.toggleAttribute?.('data-paused', state === 'paused' || state === 'verifying');
         if(state==='paused') document.getElementById('dlProgTxt').textContent=message || '已暂停，已下载部分保留在当前页面';
         if(state==='verifying') document.getElementById('dlProgTxt').textContent='正在验证，完成后继续下载…';
         if(state==='running') document.getElementById('dlProgTxt').textContent='正在继续下载…';
@@ -506,6 +509,18 @@ var deviceId = (function(){
   window.addEventListener('beforeunload',function(e){ if(activeDownload){ e.preventDefault(); e.returnValue=''; } });
   function fetchBlobProgress(url,onProgress,control){
     return window.YTFetch.getProxy(url,null,onProgress,control);
+  }
+  function drawDlProg(pct, hide){
+    var bar = document.getElementById('dlProgBar');
+    if (window.JxVideoSave?.progress) window.JxVideoSave.progress(bar, pct, hide);
+    else {
+      bar.style.width = (pct || 0) + '%';
+      if (hide) hide();
+    }
+  }
+  function completeDlProg(){
+    document.getElementById('dlProgTxt').textContent = '下载完成 100%';
+    drawDlProg(100, hideDlProg);
   }
   // 下载完成后保存。苹果设备优先显示保存弹窗。组件未加载时保留原有分享和手动保存路径。
   var _pendingFile = null;
@@ -586,24 +601,20 @@ var deviceId = (function(){
     if (received && received !== total && Date.now() < nextDlPaint) return;
     nextDlPaint = received ? Date.now() + 80 : 0;
     var wrap = document.getElementById('dlProg');
-    var bar = document.getElementById('dlProgBar');
     var txt = document.getElementById('dlProgTxt');
     wrap.style.display = 'block';
     if(total > 0){
       var pct = Math.min(99, Math.floor(received / total * 100));
-      bar.style.width = pct + '%';
-      bar.style.opacity = '';
+      drawDlProg(pct);
       txt.textContent = '下载中 ' + pct + '%（' + fmtMB(received) + ' / ' + fmtMB(total) + '）';
     }else{
-      bar.style.width = '0%';
-      bar.style.opacity = '.4';
+      drawDlProg(null);
       txt.textContent = '下载中，已接收 ' + fmtMB(received) + '…';
     }
   }
   function resetDlProg(){
     nextDlPaint = 0;
-    var bar = document.getElementById('dlProgBar');
-    bar.style.width = '0%'; bar.style.opacity = '';
+    drawDlProg(null);
     document.getElementById('dlProgTxt').textContent = '准备下载…';
     var progress = document.getElementById('dlProg');
     progress.style.display = 'block';
@@ -619,7 +630,7 @@ var deviceId = (function(){
     control.guard(ensureHumanPass()).then(function(){ return fetchBlobProgress(proxyUrl, setDlProg, control); }).then(function(blob){
       if (activeDownload !== control) return;
       finishDownload(control);
-      hideDlProg();
+      completeDlProg();
       resetParseBtn();
       __hkSave(blob, filename);
     }).catch(function(e){
@@ -689,9 +700,9 @@ var deviceId = (function(){
     if (est > MERGE_HUGE && !window.confirm('这个视频合并前约 ' + fmtMB(est) + '，在手机里合并要全部读进内存，可能卡死或失败。\n建议改用「服务器合并」。仍要在手机里合并吗？')) return;
     var control=beginDownload(); if(!control) return; _merging = true;
     var old = btn.textContent; btn.disabled = true; hideError();
-    var bar = document.getElementById('dlProgBar'), txt = document.getElementById('dlProgTxt');
+    var txt = document.getElementById('dlProgTxt');
     document.getElementById('dlProg').style.display = 'block';
-    function stage(t, pct){ if (activeDownload !== control) return; txt.textContent = t; if (pct != null) { bar.style.width = pct + '%'; bar.style.opacity = ''; } }
+    function stage(t, pct){ if (activeDownload !== control) return; txt.textContent = t; if (pct != null) drawDlProg(pct); }
     var vg = 0, vt = 0, ag = 0, at = 0, nextMergePaint = 0;
     function prog(){
       var tot = vt + at, g = vg + ag;
@@ -1372,7 +1383,7 @@ var deviceId = (function(){
     }).then(function(blob){
       if (!current()) return;
       finishDownload(control);
-      hideDlProg();
+      completeDlProg();
       resetMergeBtn();
       __hkSave(blob, mergedName(filename, blob.type));
       report('合并完成，文件 ' + fmtMB(blob.size) + '，请选择保存位置。');
