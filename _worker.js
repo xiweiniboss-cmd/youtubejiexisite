@@ -83,6 +83,15 @@ function ipLimitKey(ip) {
 // 缺少 PARSE_DB 同样拒绝；本地测试需提供 D1，预览不再回退 KV。
 const RL_COOLDOWN_SECS = 60;
 const RL_DAILY_LIMIT = 20;
+// Use the Beijing admission day even if settlement crosses midnight.
+// SQLite comparisons require a finite bound. Keep counters and cooldowns intact.
+function christmasUnlimited(day) {
+  return day >= '2026-12-25' && day <= '2027-01-01';
+}
+function parseLimit(day) {
+  return christmasUnlimited(day) ? Number.MAX_SAFE_INTEGER : RL_DAILY_LIMIT;
+}
+
 const PARSE_COOLDOWN_SECS = 0; // YouTube 解析不设间隔（2026-11-19 博士要求）；反馈仍走自己的 600 秒
 const RL_TIMEOUT_MS = 2000;
 function rlDate(now = Date.now()) {
@@ -107,6 +116,7 @@ async function rateTake(env, site, rawIp, limit = RL_DAILY_LIMIT, cooldownSecs =
   const ip = ipLimitKey(rawIp);
   if (!ip) return RL_BUSY;
   const now = Date.now();
+  if (site === 'youtube') limit = parseLimit(rlDate(now));
   const prefix = site + ':' + ip + ':';
   const upper = prefix + '~'; // Stored suffixes are ISO dates; use the primary-key range, not a full-table scan.
   const k = prefix + new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
@@ -1023,7 +1033,7 @@ async function handleParse(request, env, ctx) {
     return response;
   }
 
-  return await withSuccessSlot(env.PARSE_DB, rl.key, RL_DAILY_LIMIT, async () => {
+  return await withSuccessSlot(env.PARSE_DB, rl.key, parseLimit(rl.key.slice(-10)), async () => {
     plPass(request); // 人机验证（入口 checkHuman）+ 冷却 + 每日次数都过了：这次解析才记进 D1 parse_log
     try {
       const result = await parseYoutubeViaRedFox(shareText, { apiKey, guardedFetch: redfoxClient(request, env, 'youtube', shareText, ctx, clock) }, debug);
@@ -1967,7 +1977,9 @@ async function handleParseQuota(request, env) {
   const DAILY_LIMIT = RL_DAILY_LIMIT;
   const used = await rateUsed(env, 'youtube', request.headers.get('cf-connecting-ip') || '');
   if (used === null) return json({ok:false,error:RL_BUSY.msg},503);
-  return json({ ok: true, limit: DAILY_LIMIT, used, remaining: Math.max(0, DAILY_LIMIT - used) });
+  return json(christmasUnlimited(rlDate())
+    ? { ok: true, unlimited: true, limit: null, used, remaining: null }
+    : { ok: true, limit: DAILY_LIMIT, used, remaining: Math.max(0, DAILY_LIMIT - used) });
 }
 
 /* ================= 数据总览 ================= */
