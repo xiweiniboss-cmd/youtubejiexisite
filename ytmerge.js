@@ -1,31 +1,61 @@
 // 浏览器内合并：画面始终 -c copy；音频是 AAC 就 copy，不是（Opus/Vorbis 等）就只把音频转成 AAC。
 // iPhone 相册不认 MP4 里的 Opus，只转音频很快（3 分钟歌大约几秒）。
 window.YTMerge = (function(){
-  var CORE_VER = '0.12.10', FF_BASE = window.YT_FF_BASE || '/ffmpeg/';
-  var CDNS = window.YT_FF_CDNS || ['https://cdn.jsdelivr.net/npm/', 'https://unpkg.com/'];
-  var _ff = null;
-  async function blobURL(url, type, onProg){
-    var res = await fetch(url); if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + url);
-    var total = +res.headers.get('Content-Length') || 0, got = 0, chunks = [], rd = res.body.getReader();
-    for(;;){ var r = await rd.read(); if (r.done) break; chunks.push(r.value); got += r.value.length; onProg && onProg(got, total); }
-    return URL.createObjectURL(new Blob(chunks, { type: type }));
+  const FF_BASE = window.YT_FF_BASE || '/ffmpeg/';
+  const CDNS = window.YT_FF_CDNS || ['https://cdn.jsdelivr.net/npm/', 'https://unpkg.com/'];
+
+  async function blobURL(url, type, signal, onProg){
+    const res = await fetch(url, {signal});
+    if (!res.ok || !res.body) throw new Error('合并组件下载失败（HTTP ' + res.status + '）');
+    const total = +res.headers.get('Content-Length') || 0;
+    let got = 0, next = 0;
+    const parts = [], rd = res.body.getReader();
+    try {
+      for (;;) {
+        const {value,done} = await rd.read();
+        if (done) break;
+        parts.push(value);
+        got += value.byteLength;
+        if (onProg && (Date.now() >= next || got === total)) {
+          next = Date.now() + 100;
+          onProg(got, total);
+        }
+      }
+      return URL.createObjectURL(new Blob(parts, {type}));
+    } finally { rd.releaseLock(); }
   }
-  async function getFF(onStage){
-    if (_ff) return _ff;
-    onStage && onStage('加载合并组件…');
-    var mod = await import(FF_BASE + 'index.js');       // @ffmpeg/ffmpeg ESM，同源托管（module worker 不能跨域）
-    var lastErr;
-    for (var i = 0; i < CDNS.length; i++) {
+
+  async function getFF(onStage, signal){
+    onStage?.('加载合并组件…');
+    const { FFmpeg, CORE_VERSION } = await import(FF_BASE + 'index.js');
+    let lastErr;
+    for (const cdn of CDNS) {
+      if (signal.aborted) throw new Error('合并已取消');
+      const base = cdn + '@ffmpeg/core@' + CORE_VERSION + '/dist/esm/';
+      const ff = new FFmpeg();
+      let coreURL, wasmURL;
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      const timer = setTimeout(cancel, 120000);
+      signal.addEventListener('abort', cancel, {once:true});
       try {
-        var base = CDNS[i] + '@ffmpeg/core@' + CORE_VER + '/dist/esm/';
-        var coreURL = await blobURL(base + 'ffmpeg-core.js', 'text/javascript');
-        var wasmURL = await blobURL(base + 'ffmpeg-core.wasm', 'application/wasm', function(g, t){
-          onStage && onStage('首次使用，下载合并组件 ' + (t ? Math.round(g / t * 100) + '%' : (g / 1048576).toFixed(1) + 'MB') + '（约 31MB）');
+        coreURL = await blobURL(base + 'ffmpeg-core.js', 'text/javascript', controller.signal);
+        wasmURL = await blobURL(base + 'ffmpeg-core.wasm', 'application/wasm', controller.signal, (g, t) => {
+          onStage?.('下载合并组件 ' + (t ? Math.round(g / t * 100) + '%' : (g / 1048576).toFixed(1) + 'MB') + '（约 31MB）');
         });
-        var ff = new mod.FFmpeg();
-        await ff.load({ coreURL: coreURL, wasmURL: wasmURL });
-        _ff = ff; return ff;
-      } catch (e) { lastErr = e; }
+        if (controller.signal.aborted) throw new Error('合并组件加载超时');
+        await ff.load({coreURL, wasmURL}, {signal:controller.signal});
+        return ff;
+      } catch (e) {
+        ff.terminate();
+        lastErr = e;
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+        // LOAD resolves after the module and WASM binary have been consumed.
+        if (coreURL) URL.revokeObjectURL(coreURL);
+        if (wasmURL) URL.revokeObjectURL(wasmURL);
+      }
     }
     throw lastErr || new Error('合并组件加载失败');
   }
@@ -35,7 +65,7 @@ window.YTMerge = (function(){
     var head = new Uint8Array(await blob.slice(0, 256 * 1024).arrayBuffer());
     if (head[0] === 0x1A && head[1] === 0x45 && head[2] === 0xDF && head[3] === 0xA3) return { ext: 'webm', aac: false };
     if (head[0] === 0x4F && head[1] === 0x67 && head[2] === 0x67 && head[3] === 0x53) return { ext: 'ogg', aac: false };
-    var txt = ''; for (var i = 0; i < head.length; i++) txt += String.fromCharCode(head[i]);
+    const txt = new TextDecoder('latin1').decode(head);
     if (/Opus|fLaC|ac-3|ec-3/.test(txt)) return { ext: 'm4a', aac: false };
     return { ext: 'm4a', aac: true };
   }
@@ -43,31 +73,49 @@ window.YTMerge = (function(){
     var head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
     return (head[0] === 0x1A && head[1] === 0x45 && head[2] === 0xDF && head[3] === 0xA3) ? 'webm' : 'mp4';
   }
-  // video, audio: Blob；返回合并后的 mp4 Blob
+  // WORKERFS reads directly from the input Blobs. Older cores without it
+  // receive transferred arrays one at a time instead of two upfront copies.
+  async function inputFiles(ff, tracks){
+    await ff.createDir('/input');
+    const mounted = await ff.mount('WORKERFS', {blobs:tracks}, '/input');
+    if (mounted) return tracks.map(track => '/input/' + track.name);
+    for (const track of tracks) {
+      await ff.writeFile(track.name, new Uint8Array(await track.data.arrayBuffer()));
+    }
+    return tracks.map(track => track.name);
+  }
+
   async function merge(video, audio, onStage){
-    var ff = await getFF(onStage);
-    var ai = await sniffAudio(audio);
-    onStage && onStage(ai.aac ? '正在合并音视频…' : '正在合并音视频（声音转成 AAC）…');
-    var vExt = await sniffVideoExt(video), aExt = ai.ext;
-    var prog = function(e){ onStage && onStage('正在合并音视频… ' + Math.max(0, Math.min(100, Math.round(e.progress * 100))) + '%'); };
-    ff.on('progress', prog);
-    var aArgs = ai.aac ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '160k', '-ac', '2'];
-    var code, data;
+    const controller = new AbortController();
+    let ff, data;
+    const cancel = () => { controller.abort(); ff?.terminate(); };
+    window.addEventListener('pagehide', cancel, {once:true});
+    const prog = e => onStage?.('正在合并音视频… ' + Math.max(0, Math.min(100, Math.round(e.progress * 100))) + '%');
     try {
-      await ff.writeFile('v.' + vExt, new Uint8Array(await video.arrayBuffer()));
-      await ff.writeFile('a.' + aExt, new Uint8Array(await audio.arrayBuffer()));
-      code = await ff.exec(['-i', 'v.' + vExt, '-i', 'a.' + aExt, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy'].concat(aArgs, ['-movflags', '+faststart', 'out.mp4']));
+      const [ai, vExt] = await Promise.all([sniffAudio(audio), sniffVideoExt(video)]);
+      ff = await getFF(onStage, controller.signal);
+      if (controller.signal.aborted) throw new Error('合并已取消');
+      onStage?.(ai.aac ? '正在合并音视频…' : '正在合并音视频（声音转成 AAC）…');
+      ff.on('progress', prog);
+      const [v, a] = await inputFiles(ff, [
+        {name:'v.' + vExt, data:video},
+        {name:'a.' + ai.ext, data:audio}
+      ]);
+      const aArgs = ai.aac ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '160k', '-ac', '2'];
+      const code = await ff.exec(['-i', v, '-i', a, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy',
+        ...aArgs, '-movflags', '+faststart', 'out.mp4'], 600000);
       if (code !== 0) throw new Error('合并失败（ffmpeg ' + code + '）');
       data = await ff.readFile('out.mp4');
     } finally {
-      // exec 抛异常（内存不够、被中断）时也要解绑进度回调、删掉临时文件，否则下一次合并会串进度、占内存。
-      ff.off('progress', prog);
-      var tmp = ['v.' + vExt, 'a.' + aExt, 'out.mp4'];
-      for (var k = 0; k < tmp.length; k++) { try { await ff.deleteFile(tmp[k]); } catch (e) {} }
+      window.removeEventListener('pagehide', cancel);
+      if (ff) {
+        ff.off('progress', prog);
+        ff.terminate(); // frees the mount, MEMFS, and WASM heap also on errors
+      }
     }
-    return new Blob([data], { type: 'video/mp4' });
+    return new Blob([data], {type:'video/mp4'});
   }
-  return { merge: merge, preload: getFF };
+  return { merge: merge };
 })();
 
 // 可暂停的内存分段下载：仅当前页面有效；已收字节保留，暂停会中断所有活动请求。
@@ -172,7 +220,14 @@ window.YTFetch = (function(){
     // 先验证响应范围和文件标识，再用空闲并发槽预取后续分段。
     var allowParallel;
     var prefixReady = new Promise(function(resolve){ allowParallel = resolve; });
-    function progress(){ onProg(got,total || 0); }
+    var nextReport=0, reported=-1, reportedTotal=-1;
+    function progress(){
+      if (got===reported && total===reportedTotal) return;
+      // Coalesce chunks, while preserving milestones on fast transfers.
+      if (got!==total && Date.now()<nextReport && (!total || got-reported<total/20)) return;
+      nextReport=Date.now()+80; reported=got; reportedTotal=total;
+      onProg(got,total || 0);
+    }
     function watchdog(controller){
       var timer, next=0, expired=false;
       function arm(){
@@ -183,6 +238,12 @@ window.YTFetch = (function(){
       }
       arm();
       return {arm:arm, stop:function(){ clearTimeout(timer); }, get expired(){return expired;}};
+    }
+    function pack(job){
+      if (!job.chunks.length) return;
+      (job.blobs ||= []).push(new Blob(job.chunks));
+      job.chunks.length=0;
+      job.packed=job.bytes;
     }
     async function part(job){
       var failures=0, single=false;
@@ -245,6 +306,8 @@ window.YTFetch = (function(){
             if(got+n>CH*512) throw error('文件超过单任务分段上限','DOWNLOAD_TOO_LARGE');
             if(job.end!==null && job.start+job.bytes+n>job.end+1) throw error('下载分段长度错误','RANGE_INVALID');
             job.chunks.push(r.value); job.bytes+=n; got+=n; progress();
+            // Bound retained JS array buffers on long one-shot downloads too.
+            if (job.bytes - (job.packed || 0) >= CH) pack(job);
             if (allowParallel && job.start === 0 && identity && ranged && total > CH &&
                 job.bytes >= 256 * 1024 && +cr[2] === job.end) {
               allowParallel();
@@ -285,10 +348,15 @@ window.YTFetch = (function(){
         for (var i=1; i<concurrency && jobs.length; i++) ws.push(worker());
         await Promise.all(ws);
       }
-      var flat=[]; slots.forEach(function(j){ for (var chunk of j.chunks) flat.push(chunk); j.chunks=[]; });
+      var flat=[];
+      for (const job of slots) {
+        pack(job);
+        flat.push(...job.blobs);
+        job.blobs=[];
+      }
       if(total!==null && got!==total) throw error('下载文件长度不完整','RANGE_INVALID');
       return new Blob(flat,{type:type || 'video/mp4'});
-    } catch(e){ control.fail(e); slots.forEach(function(j){ j.chunks=[]; }); throw e; }
+    } catch(e){ control.fail(e); slots.forEach(function(j){ j.chunks=[]; j.blobs=[]; }); throw e; }
   }
   async function get(u,type,onProg,ua,spec,control){ return getProxy(proxyFor(u,ua || '',spec || null),type,onProg,control); }
   return {get:get,getProxy:getProxy,createControl:createControl};

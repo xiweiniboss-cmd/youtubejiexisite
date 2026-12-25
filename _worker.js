@@ -2,13 +2,13 @@
 // 根目录放 _worker.js：/api/* 走这里，其余走 env.ASSETS 静态资源
 // 解析通道：RedFoxHub /story/api/parseWork/videoDownload/youtube
 // 需要环境变量 REDFOX_API_KEY（与小红书/抖音站同一个 key，直接复用）
-// 反馈系统：KV 绑定 FEEDBACK_KV、R2 绑定 FEEDBACK_BUCKET、环境变量 FEEDBACK_ADMIN_KEY
+// 在线客服和管理后台使用 FEEDBACK_KV、FEEDBACK_BUCKET 与 FEEDBACK_ADMIN_KEY
 //   （与小红书站/TikTok站/抖音站共用同一套 KV/R2/管理密码）
 // 人机验证：TURNSTILE_SITE_KEY（公开）+ TURNSTILE_SECRET_KEY（保密），各站共用同一套
-//   配了 TURNSTILE_SECRET_KEY 才校验（不配 = 跳过，并在日志里打一次警告）。
-//   受保护：/api/parse /api/yt-hd /api/ytdl /api/yt1080-start /api/yt-direct。
+//   未配置 TURNSTILE_SECRET_KEY 则拒绝，除非明确设置 TURNSTILE_DISABLED=1。
+//   受保护：/api/parse /api/yt-hd /api/ytdl /api/yt1080-start。
 //   前端带 X-Turnstile-Token 请求头 时 Worker 调 siteverify，通过后下发 5 分钟的签名通行证 Cookie yt_hp
-//   （HMAC-SHA256，密钥由 TURNSTILE_SECRET_KEY 派生，不需要新变量），之后的解析 / 高清 / 下载 / 合并凭 Cookie 放行。
+//   （HMAC-SHA256，密钥由 TURNSTILE_SECRET_KEY 派生，不需要新变量），之后的高清 / 下载 / 合并凭 Cookie 放行，每次解析仍需新 token。
 //   /api/yt1080-status、/api/yt1080-file 只认已有任务 id（任务只能经受保护的 yt1080-start 创建），不拦，
 //   这样「合并历史（保留 1 小时）」里的成品在通行证过期后也能下载；任务 id 必须是 6–64 位 [A-Za-z0-9_-]，否则 400 不转发。
 //   通行证有效时不调 siteverify；只有距 2 小时封顶不足 15 分钟且请求带了新 token 时才真验一次并换全新通行证。
@@ -33,7 +33,7 @@
 //    "running":n,"queued":n,"max_concurrent":n,"max_queue":n}
 //   Worker 只取这些字段并转成数字，自己算百分比（CPU = load1/cores*100，封顶 100），口令不会回传。
 //   任务数优先读 jobs.*，没有则读顶层 running/queued（新版 /status 就是顶层字段）。
-// 队列徽章 /api/queue（前端「当前处理中 X/3 · 排队 Y」）：Worker 请求 EC2 的
+// 页面队列徽章与服务器详情共用 /api/server-status。旧客户端仍可用 /api/queue，Worker 请求 EC2 的
 //   GET {YT_MERGE_BASE}/queue   不带口令（该接口本身公开），超时 5 秒
 //   期望返回 200 JSON：{"running":n,"queued":n,"max_concurrent":n,"max_queue":n}
 //   Worker 只回传这四个数字和 ok，绝不附加口令。结果同样边缘缓存约 4 秒并单飞。
@@ -47,13 +47,8 @@
 // 年龄限制看 playabilityStatus.reason，不要只看 status：LOGIN_REQUIRED 也会是「Sign in to confirm you're not a bot」。
 
 const REDFOX_BASE = 'https://redfox.hk';
-const UA_MOBILE =
-  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 const UA_PC =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-
-// 附件类型白名单：浏览器传上来的 type 可被伪造，image/svg+xml 这类能带脚本的类型一律拒收
-const SAFE_ATTACH_TYPE = /^(image\/(png|jpe?g|pjpeg|gif|webp|heic|heif|avif|bmp)|video\/[a-z0-9.+-]+)$/i;
 
 /* ================= 安全辅助（Round 2）：IP 归一 / CORS 白名单 / 管理员 Cookie 登录 / 跳转逐跳校验 ================= */
 // 限流用的 IP 键：IPv4 原样；IPv6 归一到 /64（同一用户通常独占一个 /64，换后 64 位就能拿新配额）
@@ -78,7 +73,7 @@ function ipLimitKey(ip) {
 // ================= 原子频控（D1 rate_counter，和微博站共用同一张表） =================
 // 通用：冷却 60 秒（YouTube 解析已设为 0）+ 每 IP（IPv6 按 /64）每天（北京时间）20 次。每日计数按日分键，冷却跨日检查。
 // 解析之前用一条条件 UPSERT 原子地「判断 + 占坑」（含既有历史记录，无需迁移）：
-//   并发一批请求只有第一个能占到坑；失败的解析也算一次（不能拿坏链接无限刷上游接口）。
+//   解析使用成功预留位，确认成功后才计数。高清无票查询独立计数。
 // D1 出错 / 超过 2 秒：直接拒绝（503「服务繁忙，请稍后再试」），不再退回 KV。
 // 缺少 PARSE_DB 同样拒绝；本地测试需提供 D1，预览不再回退 KV。
 const RL_COOLDOWN_SECS = 60;
@@ -92,7 +87,7 @@ function parseLimit(day) {
   return christmasUnlimited(day) ? Number.MAX_SAFE_INTEGER : RL_DAILY_LIMIT;
 }
 
-const PARSE_COOLDOWN_SECS = 0; // YouTube 解析不设间隔（2026-11-19 博士要求）；反馈仍走自己的 600 秒
+const PARSE_COOLDOWN_SECS = 0; // YouTube 解析不设间隔（2026-11-19 博士要求）
 const RL_TIMEOUT_MS = 2000;
 function rlDate(now = Date.now()) {
   return new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
@@ -116,10 +111,10 @@ async function rateTake(env, site, rawIp, limit = RL_DAILY_LIMIT, cooldownSecs =
   const ip = ipLimitKey(rawIp);
   if (!ip) return RL_BUSY;
   const now = Date.now();
-  if (site === 'youtube') limit = parseLimit(rlDate(now));
+  if ((site === 'youtube' || site === 'youtube_hd') && christmasUnlimited(rlDate(now))) limit = Number.MAX_SAFE_INTEGER;
   const prefix = site + ':' + ip + ':';
   const upper = prefix + '~'; // Stored suffixes are ISO dates; use the primary-key range, not a full-table scan.
-  const k = prefix + new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  const k = prefix + rlDate(now);
   const db = env && env.PARSE_DB;
   if (db && typeof db.prepare === 'function') {
     try {
@@ -151,46 +146,44 @@ async function rateUsed(env, site, rawIp) {
   }
   return null; // Unknown quota must not look like a fresh allowance.
 }
-// 人机验证 fail-closed：没配 TURNSTILE_SECRET_KEY 就拒绝解析，除非明确设了 TURNSTILE_DISABLED=1
-
-// ================= yt-hd / yt-direct 计数 + 小票 =================
-// 前端解析成功后会自动打一次 /api/yt-hd，所以它们不跟解析抢同一个坑：
-//   解析成功 → 给「这个视频 ID + 这个 IP」发一张 10 分钟的小票：yt-hd 限用 1 次、yt-direct 限用 2 次，带票不扣次数；
-//   没票（或票用完 / 过期 / 换了 IP 或视频）→ 扣 yt-hd 和 yt-direct 共用的单独计数：每 IP 每天 20 次，不设冷却。
-// 小票存在 D1 rate_counter（n = 已用次数，exp = 过期时间），用一条带条件的 UPDATE 原子核销，并发也只能用够限定次数。
+// Automatic HD lookups redeem a 10-minute, IP + video bound ticket once.
+// In production D1 settles the successful parse and its ticket atomically.
 const YT_TICKET_TTL_MS = 10 * 60 * 1000;
-const YT_TICKET_USES = { hd: 1, direct: 2 };
 const YT_EXTRA_DAILY_LIMIT = 20;
-function ytTicketKey(kind, ip, vid) { return 'ytt:' + kind + ':' + ip + ':' + vid; }
-async function ytTicketIssue(env, rawIp, vid) {
-  const ip = ipLimitKey(rawIp);
-  const db = env && env.PARSE_DB;
-  if (!ip || !vid || !db || typeof db.prepare !== 'function') return false;
-  const exp = Date.now() + YT_TICKET_TTL_MS;
-  for (const kind of Object.keys(YT_TICKET_USES)) {
-    try {
-      await rlWithTimeout(db.prepare(
-        'INSERT INTO rate_counter (k, n, last, exp) VALUES (?, 0, 0, ?) ON CONFLICT(k) DO UPDATE SET n = 0, last = 0, exp = excluded.exp'
-      ).bind(ytTicketKey(kind, ip, vid), exp).run(), RL_TIMEOUT_MS);
-    } catch { return false; }
-  }
-  return true;
+function ytTicketKey(ip, vid) { return 'ytt:hd:' + ip + ':' + vid; }
+async function ytTicketIssue(env, rawIp, vid, chargeKey) {
+  const ip = ipLimitKey(rawIp), db = env?.PARSE_DB;
+  if (!ip || !db?.prepare || (!vid && !chargeKey)) return false;
+  try {
+    const statements = [];
+    if (chargeKey) statements.push(db.prepare(
+      'UPDATE rate_counter SET n=n+1 WHERE k=? RETURNING n'
+    ).bind(chargeKey));
+    // UPDATE can succeed with zero rows. If the reservation disappeared,
+    // the second statement must also leave the ticket untouched.
+    if (vid) statements.push(db.prepare(
+      'INSERT INTO rate_counter (k,n,last,exp) SELECT ?,0,0,? ' +
+      'WHERE ? IS NULL OR EXISTS(SELECT 1 FROM rate_counter WHERE k=?) ' +
+      'ON CONFLICT(k) DO UPDATE SET n=0,last=0,exp=excluded.exp RETURNING n'
+    ).bind(ytTicketKey(ip, vid), Date.now() + YT_TICKET_TTL_MS, chargeKey ?? null, chargeKey ?? null));
+    return (await d1Returning(db, statements)).every(Boolean);
+  } catch { return false; }
 }
-async function ytTicketUse(env, kind, rawIp, vid) {
+async function ytTicketUse(env, rawIp, vid) {
   const ip = ipLimitKey(rawIp);
   const db = env && env.PARSE_DB;
   if (!ip || !vid || !db || typeof db.prepare !== 'function') throw new Error('ticket storage unavailable');
   try {
     const got = await rlWithTimeout(db.prepare(
       'UPDATE rate_counter SET n = n + 1, last = ? WHERE k = ? AND n < ? AND exp > ? RETURNING n'
-    ).bind(Date.now(), ytTicketKey(kind, ip, vid), YT_TICKET_USES[kind], Date.now()).first(), RL_TIMEOUT_MS);
+    ).bind(Date.now(), ytTicketKey(ip, vid), 1, Date.now()).first(), RL_TIMEOUT_MS);
     return !!got;
   } catch { throw new Error('ticket storage unavailable'); }
 }
-// 带票放行；没票扣 yt-hd / yt-direct 的单独计数（D1 挂了照样拒绝）
-async function ytExtraTake(request, env, kind, vid) {
+// 带票放行；没票扣 yt-hd 的单独计数（D1 挂了照样拒绝）
+async function ytExtraTake(request, env, vid) {
   const ip = request.headers.get('cf-connecting-ip') || '';
-  try { if (await ytTicketUse(env, kind, ip, vid)) return { ok: true }; }
+  try { if (await ytTicketUse(env, ip, vid)) return { ok: true }; }
   catch { return RL_BUSY; }
   const rl = await rateTake(env, 'youtube_hd', ip, YT_EXTRA_DAILY_LIMIT, 0);
   if (!rl.ok && rl.status === 429) return { ...rl, msg: '今日高清获取次数已用完（' + YT_EXTRA_DAILY_LIMIT + ' 次），明天再来吧' };
@@ -213,13 +206,15 @@ function originAllowed(origin, request, env) {
   if (!origin) return false;
   let o;
   try { o = new URL(origin); } catch { return false; }
+  if (!secureUrl(o) || o.origin !== origin) return false;
   if (origin === new URL(request.url).origin) return true;
   const extra = String((env && env.ALLOWED_ORIGINS) || '').split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean);
   if (SITE_ORIGINS.includes(origin) || extra.includes(origin)) return true;
   return o.protocol === 'https:' && SITE_ORIGINS.some((s) => o.hostname.endsWith('.' + new URL(s).hostname));
 }
 function applyCors(request, env, resp) {
-  if (!resp || !new URL(request.url).pathname.startsWith('/api/')) return resp;
+  const path = new URL(request.url).pathname;
+  if (!resp || !path.startsWith('/api/') || path === '/api/ping' || path === '/api/server-status') return resp;
   const origin = request.headers.get('Origin') || '';
   const r = new Response(resp.body, resp);
   r.headers.delete('Access-Control-Allow-Origin');
@@ -228,13 +223,26 @@ function applyCors(request, env, resp) {
   return r;
 }
 
+// Workerd only accepts manual/follow. Reject redirects from endpoints
+// carrying a merge token or session credentials before reading their body.
+async function fetchFixedOrigin(url, init) {
+  const response = await fetch(url, {...init, redirect: 'manual'});
+  if (response.status >= 300 && response.status < 400) {
+    try { await response.body?.cancel(); } catch {}
+    throw new Error('上游返回了意外的重定向');
+  }
+  return response;
+}
+function secureUrl(u) {
+  return u.protocol === 'https:' && !u.username && !u.password && !u.port;
+}
 // 代理抓取：手动跟随跳转（最多 maxHops 次），每一跳都只允许 https + 白名单域名，否则返回 null
 async function fetchAllowedHops(url, init, isAllowed, maxHops = 5) {
   let cur = String(url);
   for (let hop = 0; hop <= maxHops; hop++) {
     let u;
     try { u = new URL(cur); } catch { return null; }
-    if (u.protocol !== 'https:' || !isAllowed(u.hostname)) return null;
+    if (!secureUrl(u) || !isAllowed(u.hostname)) return null;
     const resp = await fetch(u.toString(), { ...init, redirect: 'manual' });
     const loc = resp.headers.get('location');
     if (resp.status >= 300 && resp.status < 400 && loc) {
@@ -270,13 +278,6 @@ function adminNormIp(raw) {
   return '';
 }
 function adminFlagOn(v) { return /^(1|true|yes|on)$/i.test(String(v == null ? '' : v).trim()); }
-function safeEqual(a, b) {
-  a = String(a); b = String(b);
-  const len = Math.max(a.length, b.length);
-  let x = a.length ^ b.length;
-  for (let i = 0; i < len; i++) x |= (i < a.length ? a.charCodeAt(i) : 0) ^ (i < b.length ? b.charCodeAt(i) : 0);
-  return x === 0;
-}
 async function adminTimingSafeEqual(a, b) {
   const enc = new TextEncoder();
   const nonce = new Uint8Array(32);
@@ -670,21 +671,13 @@ async function verifyTurnstileResult(token, secret, request) {
     return 'unavailable';
   }
 }
-async function verifyTurnstile(token, secret, request) {
-  try {
-    return (await verifyTurnstileResult(token, secret, request)) === 'ok';
-  } catch {
-    return false;
-  }
-}
-
-// ---------- 人机验证通行证（一次 siteverify 通过后，5 分钟内的解析 / 高清 / 下载 / 合并都不用再点验证） ----------
+// ---------- 人机验证通行证（验证后 5 分钟内高清 / 下载 / 合并可复用，解析仍需新 token） ----------
 const YT_HOSTS = ['youtube.com', 'youtu.be', 'youtube-nocookie.com'];
 function isYouTubeUrl(u) {
   try {
     const x = new URL(u);
     const h = x.hostname.toLowerCase().replace(/\.$/, '');
-    return (x.protocol === 'https:' || x.protocol === 'http:') && YT_HOSTS.some((d) => h === d || h.endsWith('.' + d));
+    return secureUrl(x) && YT_HOSTS.some((d) => h === d || h.endsWith('.' + d));
   } catch {
     return false;
   }
@@ -695,7 +688,7 @@ export const HUMAN_PASS_MAX_AGE_SECS = 2 * 60 * 60; // 续期封顶：距第一�
 const HUMAN_PASS_RENEW_BELOW_SECS = 3 * 60; // 剩余不足 3 分钟时顺手续期（长下载 / 分段合并不会中途 403）
 // 距 2 小时封顶不足 15 分钟时，如果请求里正好带了新的 Turnstile token，就真验一次并换一张全新通行证（重新计 2 小时）
 export const HUMAN_PASS_REFRESH_NEAR_CAP_SECS = 15 * 60;
-export const HUMAN_PATHS = new Set(['/api/human-pass', '/api/parse', '/api/yt-hd', '/api/ytdl', '/api/yt1080-start', '/api/yt-direct']);
+export const HUMAN_PATHS = new Set(['/api/human-pass', '/api/parse', '/api/yt-hd', '/api/ytdl', '/api/yt1080-start']);
 const HUMAN_MSG_REQUIRED = '请先完成人机验证';
 const HUMAN_MSG_FAILED = '人机验证未通过，请重试';
 const HUMAN_MSG_UNAVAILABLE = '验证服务暂时连不上，请稍后再试';
@@ -855,10 +848,9 @@ async function redfoxPost(path, { apiKey, guardedFetch }, body) {
       body: JSON.stringify({ ...body, source: 'youtube-dl-pages' }),
       signal: ctrl.signal,
     });
-    const text = await resp.text();
-    let j = null;
+    let j;
     try {
-      j = JSON.parse(text);
+      j = await resp.json();
     } catch {
       throw new Error('RedFoxHub 返回了非 JSON 数据（HTTP ' + resp.status + '）');
     }
@@ -890,15 +882,17 @@ function extractYoutubeUrl(text) {
 }
 
 // 提取 video id，支持 watch?v=、youtu.be/、shorts/、embed/、music.youtube.com 等
+// All three routes call this after checking the host. Resolve the path
+// before the query so a shared short URL and its HD ticket agree.
+const YT_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 function extractVideoId(url) {
-  const s = String(url || '');
-  let m = s.match(/[?&]v=([A-Za-z0-9_-]{11})/);
-  if (m) return m[1];
-  m = s.match(/youtu\.be\/([A-Za-z0-9_-]{11})/);
-  if (m) return m[1];
-  m = s.match(/youtube\.com\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})/);
-  if (m) return m[1];
-  return null;
+  const target = new URL(url);
+  const short = /(^|\.)youtu\.be\.?$/.test(target.hostname);
+  const match = short
+    ? target.pathname.match(/^\/([A-Za-z0-9_-]{11})\/?$/)
+    : target.pathname.match(/^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})\/?$/);
+  const id = match?.[1] || target.searchParams.get('v') || '';
+  return YT_VIDEO_ID.test(id) && id !== 'videoseries' ? id : null;
 }
 
 // ---------- 结果提取 ----------
@@ -943,7 +937,7 @@ function extractResources(data) {
 async function parseYoutubeViaRedFox(shareText, apiKey, debug) {
   const rawUrl = extractYoutubeUrl(shareText);
   if (!rawUrl) throw new Error('没找到有效的链接，请粘贴 YouTube 分享链接');
-  if (!/youtu\.?be/i.test(rawUrl)) throw new Error('这不是 YouTube 链接，请检查后重试');
+  if (!isYouTubeUrl(rawUrl)) throw new Error('这不是 YouTube 链接，请检查后重试');
 
   const videoId = extractVideoId(rawUrl);
   const canonical = videoId ? 'https://www.youtube.com/watch?v=' + videoId : null;
@@ -989,22 +983,45 @@ async function parseYoutubeViaRedFox(shareText, apiKey, debug) {
 
 // ---------- 解析 ----------
 // 只有非关键统计可在响应后完成。额度和计费仍须同步确认。
-async function recordParseStats(kv, cf, ip, deviceId) {
-  const cc = String(cf.country || 'XX').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'XX';
-  const entry = { t: Date.now(), ip, dev: deviceId || '', cc, region: cf.region || '', city: cf.city || '' };
-  async function increment(key) {
-    const current = Number((await kv.get(key)) || 0);
-    await kv.put(key, String(current + 1));
+// BEGIN shared/backend/stats.js
+// Worker KV is eventually consistent. Use one atomic SQL statement for the
+// lifetime and country totals. Keep the existing KV keys for legacy readers.
+// No personal data is written into these aggregate counters.
+const STATS_KEY = 'jx_stats:';
+function statNumber(raw) {
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+async function statKv(kv, key) {
+  try { return await kv?.get(key); } catch { return null; }
+}
+async function recordParseStats(env, site, cf, ip, deviceId) {
+  const kv = env.FEEDBACK_KV;
+  if (!kv) return;
+  const cc = /^[A-Z]{2}$/.test(cf.country) ? cf.country : 'XX';
+  async function totals() {
+    const keys = ['stats_parse_' + site, 'geoparse_' + site + '_' + cc];
+    const base = await Promise.all(keys.map(async key => statNumber(await statKv(kv, key)) + 1));
+    const values = new Map(keys.map((key, i) => [key, base[i]]));
+    try {
+      const rows = await budgetDeadline(env.PARSE_DB.prepare(
+        'INSERT INTO rate_counter(k,n,last,exp) VALUES(?,?,0,253402300799999),(?,?,0,253402300799999) ' +
+        'ON CONFLICT(k) DO UPDATE SET n=MAX(rate_counter.n+1,excluded.n) RETURNING k,n'
+      ).bind(STATS_KEY + keys[0], base[0], STATS_KEY + keys[1], base[1]).all());
+      for (const { k, n } of rows.results) values.set(k.slice(STATS_KEY.length), n);
+    } catch { /* Statistics only. Legacy KV updates remain available during D1 outages. */ }
+    await Promise.allSettled(keys.map(key => kv.put(key, String(values.get(key)))));
   }
   async function history() {
-    const key = 'parsehist_youtube';
-    const raw = await kv.get(key);
-    let list;
-    try { list = JSON.parse(raw || '[]'); } catch {}
-    await kv.put(key, JSON.stringify([entry, ...(Array.isArray(list) ? list.slice(0, 19) : [])]));
+    const key = 'parsehist_' + site;
+    let entries;
+    try { entries = JSON.parse(await kv.get(key) || '[]'); } catch { return; }
+    const item = { t: Date.now(), ip, dev: deviceId, cc, region: cf.region || '', city: cf.city || '' };
+    await kv.put(key, JSON.stringify([item, ...(Array.isArray(entries) ? entries.slice(0, 19) : [])]));
   }
-  await Promise.allSettled([increment('stats_parse_youtube'), increment('geoparse_youtube_' + cc), history()]);
+  await Promise.allSettled([totals(), history()]);
 }
+// END shared/backend/stats.js
 
 async function handleParse(request, env, ctx) {
   const apiKey = (env.REDFOX_API_KEY || '').trim();
@@ -1013,8 +1030,8 @@ async function handleParse(request, env, ctx) {
   const shareText = reqUrl.searchParams.get('url') || '';
   if (!shareText.trim()) return json({ ok: false, error: '请先粘贴 YouTube 分享链接' }, 400);
   // 文案里有链接但不是本站支持的域名：直接拒绝，不调用计费接口（按解析后的 hostname 判断）
-  const firstLink = (String(shareText).match(/https?:\/\/[^\s"'<>]+/) || [])[0] || '';
-  if (firstLink && !isYouTubeUrl(firstLink)) return json({ ok: false, error: '只支持 YouTube 链接（youtube.com / youtu.be）' }, 400);
+  const firstLink = extractYoutubeUrl(shareText);
+  if (!firstLink || !isYouTubeUrl(firstLink)) return json({ ok: false, error: '只支持 HTTPS YouTube 链接（youtube.com / youtu.be）' }, 400);
   // debug 输出上游数据结构，只给带管理口令的请求
   const debug = reqUrl.searchParams.get('debug') === '1' && (await isAdmin(request, env));
 
@@ -1022,33 +1039,33 @@ async function handleParse(request, env, ctx) {
 
   // 频控：不设间隔冷却，只保留每 IP 每天 20 次。解析前原子占坑（D1），并发打不穿，成功后结算
   const parseIp = request.headers.get('cf-connecting-ip') || '';
-  const deviceId = new URL(request.url).searchParams.get('deviceId') || '';
+  const deviceId = plDevice(request);
   const task = await mediaTask(request,env,ctx,'youtube',shareText);
   if (task.error) return task.error;
   const clock=mediaDeadline(32000);
-  const rl = await rateTake(env, 'youtube', parseIp, RL_DAILY_LIMIT, PARSE_COOLDOWN_SECS, 0);
+  // A verified single-use renewal has already paid for its parse. It still
+  // passes the shared upstream guard even if the personal daily cap is full.
+  const rl = task.renew ? {ok:true} : await rateTake(env, 'youtube', parseIp, RL_DAILY_LIMIT, PARSE_COOLDOWN_SECS, 0);
   if (!rl.ok) {
     const response = json({ ok: false, error: rl.msg }, rl.status);
     if (rl.retryAfter) response.headers.set('Retry-After', String(rl.retryAfter));
     return response;
   }
-
-  return await withSuccessSlot(env.PARSE_DB, rl.key, parseLimit(rl.key.slice(-10)), async () => {
+  return withSuccessSlot(env.PARSE_DB, rl.key, parseLimit(rl.key?.slice(-10)), async () => {
     plPass(request); // 人机验证（入口 checkHuman）+ 冷却 + 每日次数都过了：这次解析才记进 D1 parse_log
     try {
       const result = await parseYoutubeViaRedFox(shareText, { apiKey, guardedFetch: redfoxClient(request, env, 'youtube', shareText, ctx, clock) }, debug);
-      if (!task.renew) try {
-        const saved = await budgetDeadline(env.PARSE_DB.prepare('UPDATE rate_counter SET n=n+1 WHERE k=? RETURNING n').bind(rl.key).first());
-        if (!saved) throw protection();
-      } catch { return protectionResponse(Object.assign(protection(), {message:'本站次数查询暂不可用，请稍后重试'})); }
+      if ((rl.key || result.videoId) && !await ytTicketIssue(env, parseIp, result.videoId, rl.key)) {
+        return protectionResponse(Object.assign(protection(), {message:'本站次数查询暂不可用，请稍后重试'}));
+      }
       // 预览卡片（allfeedback「解析记录」）：上游没给封面时用视频 ID 拼 i.ytimg.com 缩略图
       plMeta(request, {
-        cover: result.cover || (/^[A-Za-z0-9_-]{11}$/.test(result.videoId || '') ? 'https://i.ytimg.com/vi/' + result.videoId + '/hqdefault.jpg' : ''),
+        cover: result.cover || (YT_VIDEO_ID.test(result.videoId || '') ? 'https://i.ytimg.com/vi/' + result.videoId + '/hqdefault.jpg' : ''),
         title: result.title,
         media: 'video',
       });
       if (!task.renew && env.FEEDBACK_KV) {
-        const stats = recordParseStats(env.FEEDBACK_KV, request.cf || {}, parseIp, deviceId);
+        const stats = recordParseStats(env, 'youtube', request.cf || {}, parseIp, deviceId);
         if (ctx?.waitUntil) ctx.waitUntil(stats);
         else await stats;
       }
@@ -1059,7 +1076,7 @@ async function handleParse(request, env, ctx) {
       if (debug && e.debug) body.debug = e.debug;
       return json(body, 502);
     }
-  });
+  }, 0, task.renew);
 }
 
 // ---------- YouTube 直链下载代理 ----------
@@ -1069,14 +1086,14 @@ async function handleParse(request, env, ctx) {
 // 同时带上解析时的 url= 时：重新签发失败或媒体 401/403/410，就在这一次请求里改拉那条直链。
 // 只带 url= 的老下载仍走原来的透传。
 function ytdlFilename(raw) {
-  return String(raw || 'youtube_video.mp4').replace(/["\r\n]/g, '').slice(0, 80) || 'youtube_video.mp4';
+  return Array.from(String(raw || '').replace(/["\x00-\x1f\x7f\\/]/g, '')).slice(0, 80).join('') || 'youtube_video.mp4';
 }
 
 function isAllowedMediaUrl(mediaUrl) {
   let target = null;
   try { target = new URL(mediaUrl); } catch { return false; }
   const allowed = /(^|\.)googlevideo\.com$|(^|\.)youtube\.com$|(^|\.)youtu\.be$|(^|\.)ytimg\.com$/i;
-  return /^https:$/.test(target.protocol) && allowed.test(target.hostname);
+  return secureUrl(target) && allowed.test(target.hostname);
 }
 
 function ytdlFail(status, opts = {}) {
@@ -1113,7 +1130,8 @@ function ytdlMediaResponse(resp, filename) {
   h.set('Accept-Ranges', 'bytes');
   for (const k of ['ETag', 'Last-Modified']) { const v=resp.headers.get(k); if(v) h.set(k,v); }
   h.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, ETag, Last-Modified');
-  h.set('Content-Disposition', 'attachment; filename="' + filename + '"');
+  const ascii = filename.replace(/[^\x20-\x7e]/g, '_');
+  h.set('Content-Disposition', 'attachment; filename="' + ascii + '"; filename*=UTF-8\'\'' + rfc5987(filename));
   h.set('Cache-Control', 'no-store');
   return new Response(resp.body, { status: resp.status === 206 ? 206 : 200, headers: h });
 }
@@ -1154,14 +1172,14 @@ function ytdlResolveSteps(clientKey) {
   return steps;
 }
 
-async function ytdlResolveHit(vid, itag, step, auth) {
+async function ytdlResolveHit(vid, itag, step, auth, lifetime) {
   const c = step.client;
   const useCookie = YT_COOKIE_KEYS.has(c.key) && !!auth.cookie;
   const cAuth = useCookie ? auth : { poToken: auth.poToken };
   const visitor = step.withVisitor
-    ? await ytVisitorData({ cookie: useCookie ? auth.cookie : '', force: true })
+    ? await ytVisitorData(useCookie ? auth.cookie : '', lifetime)
     : '';
-  const player = await ytPlayer(vid, c, visitor, cAuth);
+  const player = await ytPlayer(vid, c, visitor, cAuth, lifetime);
   const fmt = findFormatByItag(player, itag);
   if (!fmt || !isAllowedMediaUrl(fmt.url)) return null;
   return { url: fmt.url, ua: c.ua, cookie: useCookie ? auth.cookie : '' };
@@ -1181,60 +1199,79 @@ async function ytdlReadMedia(request, mediaUrl, ua, cookie, signal) {
 
 // fallbackUrl：解析当时的 googlevideo 直链。重新签发拿不到或媒体 401/403/410 时，同一次请求里再试这条。
 // 有回退地址时只打一次 player，避免机器人墙把 YTFetch 的每个分段都拖住。
-async function proxyResolvedYtDl(request, env, vid, itag, clientKey, filename, fallbackUrl) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 120000);
+async function proxyResolvedYtDl(request, env, vid, itag, clientKey, filename, fallbackUrl, lifetime) {
   const fallbackOk = isAllowedMediaUrl(fallbackUrl);
-  try {
-    const auth = await ytAuthFromEnv(env || {});
-    const steps = ytdlResolveSteps(clientKey);
-    const plan = fallbackOk ? steps.slice(0, 1) : steps;
-    let fetches = 0;
-    let lastStatus = 0;
-    for (const step of plan) {
-      if (fetches >= 3) break;
-      let hit = null;
-      try { hit = await ytdlResolveHit(vid, itag, step, auth); } catch { hit = null; }
-      if (!hit) continue;
-      fetches++;
-      let resp = null;
-      try {
-        resp = await ytdlReadMedia(request, hit.url, hit.ua, hit.cookie, ctrl.signal);
-      } catch (e) {
-        if (!fallbackOk) throw e;
-        break;
-      }
-      if (resp.ok && resp.body) return ytdlMediaResponse(resp, filename);
-      lastStatus = resp.status || 0;
-      try { if (resp.body) await resp.body.cancel(); } catch { /* 换下一条直链 */ }
-      if (!fallbackOk && lastStatus !== 401 && lastStatus !== 403 && lastStatus !== 410) return ytdlFail(lastStatus);
-      if (fallbackOk) break;
+  const auth = await ytAuthFromEnv(env || {});
+  const steps = ytdlResolveSteps(clientKey);
+  const plan = fallbackOk ? steps.slice(0, 1) : steps;
+  let fetches = 0;
+  let lastStatus = 0;
+  for (const step of plan) {
+    if (fetches >= 3 || lifetime.signal.aborted) break;
+    let hit = null;
+    try { hit = await ytdlResolveHit(vid, itag, step, auth, lifetime); } catch { hit = null; }
+    if (!hit || lifetime.signal.aborted) continue;
+    fetches++;
+    let resp = null;
+    try {
+      resp = await ytdlReadMedia(request, hit.url, hit.ua, hit.cookie, lifetime.signal);
+    } catch (e) {
+      if (!fallbackOk) throw e;
+      break;
     }
-    if (fallbackOk) {
-      let resp = null;
-      try {
-        resp = await ytdlReadMedia(request, fallbackUrl, YT_UA[clientKey] || UA_PC, '', ctrl.signal);
-      } catch (e) {
-        if (!lastStatus) return json({ ok: false, error: '下载失败：' + (e.message || '网络错误') }, 502);
-        return ytdlFail(lastStatus, { both: true });
-      }
-      if (resp.ok && resp.body) return ytdlMediaResponse(resp, filename);
-      lastStatus = resp.status || lastStatus;
-      try { if (resp.body) await resp.body.cancel(); } catch { /* 两条都失败 */ }
+    if (resp.ok && resp.body) return ytdlMediaResponse(resp, filename);
+    lastStatus = resp.status || 0;
+    try { if (resp.body) await resp.body.cancel(); } catch { /* 换下一条直链 */ }
+    if (!fallbackOk && lastStatus !== 401 && lastStatus !== 403 && lastStatus !== 410) return ytdlFail(lastStatus);
+    if (fallbackOk) break;
+  }
+  if (fallbackOk && !lifetime.signal.aborted) {
+    let resp = null;
+    try {
+      resp = await ytdlReadMedia(request, fallbackUrl, YT_UA[clientKey] || UA_PC, '', lifetime.signal);
+    } catch (e) {
+      if (!lastStatus) return json({ ok: false, error: '下载失败：' + (e.message || '网络错误') }, 502);
       return ytdlFail(lastStatus, { both: true });
     }
-    return ytdlFail(lastStatus);
-  } catch (e) {
-    return json({ ok: false, error: '下载失败：' + (e.message || '网络错误') }, 502);
-  } finally {
-    clearTimeout(timer);
+    if (resp.ok && resp.body) return ytdlMediaResponse(resp, filename);
+    lastStatus = resp.status || lastStatus;
+    try { if (resp.body) await resp.body.cancel(); } catch { /* 两条都失败 */ }
+    return ytdlFail(lastStatus, { both: true });
   }
+  return ytdlFail(lastStatus);
+}
+
+// Each statement returns a row on admission, none when denied. Batch D1
+// calls together, never retry a failed batch as independent writes.
+async function d1Returning(db, statements) {
+  if (statements.length === 1) return [await rlWithTimeout(statements[0].first(), RL_TIMEOUT_MS)];
+  if (typeof db.batch !== 'function') {
+    // Lightweight SQLite bindings used outside Pages.
+    const rows = [];
+    for (const statement of statements) rows.push(await rlWithTimeout(statement.first(), RL_TIMEOUT_MS));
+    return rows;
+  }
+  const results = await rlWithTimeout(db.batch(statements), RL_TIMEOUT_MS);
+  if (!Array.isArray(results) || results.length !== statements.length ||
+      results.some(r => r?.success === false || !Array.isArray(r?.results))) throw new Error('D1 batch failed');
+  return results.map(r => r.results[0]);
+}
+
+// Select and claim the first free key in ONE SQLite statement. The previous
+// per-slot loop needed up to 18 network round trips for IP + global leases.
+function claimLease(db, prefix, max, owner, now, expiry) {
+  const keys = Array.from({length:max}, (_, i) => prefix + i);
+  return db.prepare(
+    'WITH slots(k) AS (VALUES ' + keys.map(() => '(?)').join(',') + ') ' +
+    'INSERT INTO rate_counter(k,n,last,exp) SELECT s.k,?,?,? FROM slots s ' +
+    'WHERE NOT EXISTS (SELECT 1 FROM rate_counter r WHERE r.k=s.k AND r.exp>?) LIMIT 1 ' +
+    'ON CONFLICT(k) DO UPDATE SET n=excluded.n,last=excluded.last,exp=excluded.exp WHERE rate_counter.exp<=? RETURNING k'
+  ).bind(...keys, owner, now, expiry, now, now);
 }
 
 // D1 is the authority for download tasks and active streams (across isolates).
 // A video/legacy URL in a two-hour window is one task; Range/audio requests do not
-// consume parse quota. At most 20 tasks/day, 512 requests/task, 6 active streams/IP
-// (the normal UI downloads video and audio with 3 ranges each).
+// consume parse quota. At most 20 tasks/day, 512 requests/task, 6 active streams/IP.
 export const YTDL_CONCURRENCY = 6;
 export const YTDL_TASK_LIMIT = 20;
 export const YTDL_REQUEST_LIMIT = 512;
@@ -1253,13 +1290,8 @@ export async function ytdlReserve(request, env, identity) {
     catch { console.warn('[ytdl] lease release failed; bounded lease retained'); }
   };
   try {
-    for (let i = 0; i < YTDL_CONCURRENCY; i++) {
-      const key = 'yds:' + ip + ':' + i;
-      const got = await rlWithTimeout(db.prepare(
-        'INSERT INTO rate_counter(k,n,last,exp) VALUES(?,?,?,?) ON CONFLICT(k) DO UPDATE SET n=excluded.n,last=excluded.last,exp=excluded.exp WHERE rate_counter.exp <= ? RETURNING n'
-      ).bind(key, owner, now, expiry, now).first(), RL_TIMEOUT_MS);
-      if (got) { slotKey = key; break; }
-    }
+    const slot = await rlWithTimeout(claimLease(db, 'yds:' + ip + ':', YTDL_CONCURRENCY, owner, now, expiry).first(), RL_TIMEOUT_MS);
+    slotKey = slot?.k;
     if (!slotKey) return { deny: json({ok:false,code:'DOWNLOAD_CONCURRENCY',error:'同时下载的分段过多，请稍后重试'},429) };
     const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity))), b => b.toString(16).padStart(2,'0')).join('');
     const prefix = 'ydt:' + ip + ':' + rlDate() + ':';
@@ -1282,472 +1314,42 @@ export async function ytdlReserve(request, env, identity) {
 // The hard stream deadline precedes lease expiry; a stuck stream cannot overlap
 // a reclaimed slot. Clients may continue large downloads with a new Range.
 export function ytdlLeasedResponse(resp, lease, request) {
-  const reader = resp.body.getReader();
-  let finished = false, timer, controller;
-  const finish = async () => {
-    if (finished) return;
-    finished = true; clearTimeout(timer);
-    request.signal.removeEventListener('abort', abort);
-    await lease.release();
-  };
-  const abort = () => {
-    if (finished) return;
-    try { controller.error(new Error('下载已中断，请继续下载')); } catch {}
-    void reader.cancel('download aborted').catch(() => {}).then(finish);
-  };
-  const body = new ReadableStream({
-    start(c) {
-      controller = c;
-      timer = setTimeout(abort, Math.max(1, lease.expiry - Date.now() - 1000));
-      request.signal.addEventListener('abort', abort, {once:true});
-      if (request.signal.aborted) abort();
-    },
-    async pull(c) {
-      try {
-        const chunk = await reader.read();
-        if (finished) return;
-        if (chunk.done) { await finish(); c.close(); }
-        else c.enqueue(chunk.value);
-      } catch(e) { await finish(); try { c.error(e); } catch {} }
-    },
-    async cancel(reason) { try { await reader.cancel(reason); } finally { await finish(); } }
-  }, {highWaterMark:0});
-  return new Response(body, resp);
+  const remaining = Math.max(1, lease.expiry - Date.now() - 1000);
+  return holdResourceResponse(resp, lease, resourceDeadline(request, remaining));
 }
 async function handleYtDl(request, env) {
   const u = new URL(request.url), vid = (u.searchParams.get('v')||'').trim(), itag=(u.searchParams.get('itag')||'').trim();
   const media = u.searchParams.get('url')||'';
   if (vid || itag) {
-    if (!/^[A-Za-z0-9_-]{11}$/.test(vid) || !/^\d{1,4}$/.test(itag) || +itag<=0) return json({ok:false,error:'无效的视频或画质参数'},400);
+    if (!YT_VIDEO_ID.test(vid) || !/^\d{1,4}$/.test(itag) || +itag<=0) return json({ok:false,error:'无效的视频或画质参数'},400);
   } else {
     try { new URL(media); } catch { return json({ok:false,error:'无效的下载地址'},400); }
     if (!isAllowedMediaUrl(media)) return json({ok:false,error:'不支持的下载地址'},400);
   }
   const lease = await ytdlReserve(request, env, vid ? 'v:'+vid : 'u:'+media);
   if (lease.deny) return lease.deny;
+  const filename = ytdlFilename(u.searchParams.get('filename'));
+  const client = u.searchParams.get('client') || u.searchParams.get('ua') || '';
   try {
-    const resp = await handleYtDlUnchecked(request, env);
+    const resp = await ytTimedRequest({signal: request.signal}, 120000, async signal => {
+      if (vid) return proxyResolvedYtDl(request, env, vid, +itag, client, filename, media, {signal});
+      const response = await fetchAllowedHops(media, {
+        headers: ytdlUpstreamHeaders(request, YT_UA[client] || UA_PC), signal,
+      }, isAllowedMediaHost);
+      if (!response) return json({ ok: false, error: '不支持的下载地址' }, 400);
+      if (response.ok && response.body) return ytdlMediaResponse(response, filename);
+      try { await response.body?.cancel(); } catch {}
+      return ytdlFail(response.status);
+    });
     if (!resp.ok || !resp.body) { await lease.release(); return resp; }
     return ytdlLeasedResponse(resp, lease, request);
-  } catch(e) { await lease.release(); throw e; }
-}
-
-async function handleYtDlUnchecked(request, env) {
-  const u = new URL(request.url);
-  const filename = ytdlFilename(u.searchParams.get('filename'));
-  const vid = String(u.searchParams.get('v') || '').trim();
-  const itagRaw = String(u.searchParams.get('itag') || '').trim();
-  if (vid || itagRaw) {
-    if (!/^[A-Za-z0-9_-]{11}$/.test(vid) || !/^\d{1,4}$/.test(itagRaw) || +itagRaw <= 0)
-      return json({ ok: false, error: '无效的视频或画质参数' }, 400);
-    const clientKey = u.searchParams.get('client') || u.searchParams.get('ua') || '';
-    const fallbackUrl = u.searchParams.get('url') || '';
-    return proxyResolvedYtDl(
-      request,
-      env,
-      vid,
-      +itagRaw,
-      clientKey,
-      filename,
-      isAllowedMediaUrl(fallbackUrl) ? fallbackUrl : '',
-    );
-  }
-
-  const mediaUrl = u.searchParams.get('url') || '';
-  try { new URL(mediaUrl); } catch {
-    return json({ ok: false, error: '无效的下载地址' }, 400);
-  }
-  if (!isAllowedMediaUrl(mediaUrl))
-    return json({ ok: false, error: '不支持的下载地址' }, 400);
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 120000);
-  try {
-    const resp = await fetchAllowedHops(mediaUrl, {
-      headers: ytdlUpstreamHeaders(request, YT_UA[u.searchParams.get('ua') || ''] || UA_PC),
-      signal: ctrl.signal,
-    }, isAllowedMediaHost);
-    if (!resp) return json({ ok: false, error: '不支持的下载地址' }, 400);
-    if (!resp.ok || !resp.body) return ytdlFail(resp.status);
-    return ytdlMediaResponse(resp, filename);
   } catch (e) {
+    await lease.release();
     return json({ ok: false, error: '下载失败：' + (e.message || '网络错误') }, 502);
-  } finally {
-    clearTimeout(timer);
   }
 }
 
-/* ================= 反馈系统（KV 存储 + 管理后台，与小红书/TikTok/抖音站共用） ================= */
-// 反馈字段长度：message 只算用户自己写的；问题类型 kind、当前输入 link 单独存
-const FB_MSG_MAX = 2000;
-const FB_LEGACY_MAX = 3000; // 兼容旧前端把类型和链接拼进 message
-const FB_KIND_MAX = 20;
-const FB_LINK_MAX = 800;
-const FB_FILE_MAX = 20 * 1024 * 1024;
-// page 只收 http/https 地址，其他（javascript: 等）直接丢掉
-function fbSafePage(p) {
-  p = String(p || '').trim().slice(0, 200);
-  try {
-    const u = new URL(p);
-    return u.protocol === 'https:' || u.protocol === 'http:' ? p : '';
-  } catch {
-    return '';
-  }
-}
-// Keep one buffered multipart request per isolate. 20MiB of attachments in total
-// (still <=3 files), plus 1MiB envelope, bounds copies within Worker memory.
-export const FEEDBACK_BODY_MAX = 21 * 1024 * 1024;
-export const FEEDBACK_TOTAL_FILE_MAX = 20 * 1024 * 1024;
-let feedbackReading=false;
-async function feedbackBodyRequest(request,signal,env) {
-  const max=/multipart\/form-data/i.test(request.headers.get('Content-Type')||'')?FEEDBACK_BODY_MAX:16*1024;
-  const declared=request.headers.get('Content-Length');
-  if(declared!==null&&(!/^\d+$/.test(declared)||!Number.isSafeInteger(+declared)||+declared>max))throw new ResourceError(413,'反馈内容过大，附件合计不能超过20MB');
-  if(!request.body)throw new ResourceError(400,'请求格式错误');
-  const allowance=declared===null?max:+declared,day=rlDate(),exp=Date.now()+2*86400000;
-  await resourceSpend(env,`res:feedback:input:${day}:ip:${clientIpKey(request)}`,allowance,64*1024*1024,exp);
-  await resourceSpend(env,`res:feedback:input:${day}:all`,allowance,2*1024*1024*1024,exp);
-  const reader=request.body.getReader(),chunks=[];let size=0;
-  let rejectAbort;
-  const aborted=new Promise((_,reject)=>{rejectAbort=()=>{reject(new ResourceError(408,'上传超时，请重试'));void reader.cancel('feedback deadline').catch(()=>{});};});
-  signal.addEventListener('abort',rejectAbort,{once:true});
-  if(signal.aborted)rejectAbort();
-  try{
-    for(;;){const r=await Promise.race([reader.read(),aborted]);if(signal.aborted)throw new ResourceError(408,'上传超时，请重试');if(r.done)break;size+=r.value.byteLength;if(size>allowance){void reader.cancel('feedback body cap').catch(()=>{});throw new ResourceError(413,'反馈内容过大，附件合计不能超过20MB');}chunks.push(r.value);}
-    return new Request(request.url,{method:'POST',headers:request.headers,body:new Blob(chunks),signal});
-  }finally{signal.removeEventListener('abort',rejectAbort);}
-}
-async function handleFeedbackSubmit(request,env) {
-  if(!env.FEEDBACK_KV)return json({ok:false,error:'反馈功能暂未启用'},500);
-  let lease,deadline,reading=false;
-  // No request body is consumed before the shared attempt gate and leases.
-  try{
-    if(feedbackReading)throw new ResourceError(429,'正在处理上传，请稍后重试');
-    // Set synchronously, before the first await, to bound all copies per isolate.
-    feedbackReading=true;reading=true;
-    await resourceRate(request,env,'feedback');
-    lease=await resourceLease(request,env,'feedback',1,2,45000);
-    deadline=resourceDeadline(request,30000);
-    const bodyRequest=await feedbackBodyRequest(request,deadline.signal,env);
-    const parsed=await handleFeedbackSubmitUnchecked(bodyRequest,env,request);
-    return parsed;
-  }catch(e){return resourceResponse(e);}finally{deadline?.close();if(lease)await lease.release();if(reading)feedbackReading=false;if(!request.bodyUsed)void request.body?.cancel().catch(()=>{});}
-}
-
-async function handleFeedbackSubmitUnchecked(request, env, originalRequest) {
-  if (!env.FEEDBACK_KV) return json({ ok: false, error: '反馈功能暂未启用' }, 500);
-  const ct = request.headers.get('content-type') || '';
-  let message = '',
-    contact = '',
-    page = '',
-    kind = '',
-    link = '',
-    tsToken = '',
-    files = [];
-  const pick = (get) => {
-    message = String(get('message') || '').trim();
-    contact = String(get('contact') || '').trim().slice(0, 120);
-    page = String(get('page') || '');
-    kind = String(get('kind') || '').replace(/[\r\n]+/g, ' ').trim().slice(0, FB_KIND_MAX);
-    link = String(get('link') || '').trim().slice(0, FB_LINK_MAX);
-  };
-  if (ct.includes('multipart/form-data')) {
-    let form;
-    try {
-      form = await request.formData();
-    } catch {
-      return json({ ok: false, error: '请求格式错误' }, 400);
-    }
-    pick((k) => form.get(k));
-    tsToken = String(form.get('cf-turnstile-response') || '');
-    files = form.getAll('files').filter((f) => f && typeof f !== 'string' && f.size > 0);
-  } else {
-    let body;
-    try {
-      body = await request.json();
-    } catch {
-      return json({ ok: false, error: '请求格式错误' }, 400);
-    }
-    if (!body || typeof body !== 'object') return json({ ok: false, error: '请求格式错误' }, 400);
-    pick((k) => body[k]);
-    tsToken = String(body['cf-turnstile-response'] || body.tsToken || '');
-  }
-  page = fbSafePage(page);
-  if (!message && kind) message = '（未写具体描述）';
-  if (!message) return json({ ok: false, error: '请填写反馈内容' }, 400);
-  // 2000 字只算用户自己写的内容；旧前端会把问题类型和链接拼进 message，没带 kind/link 时放宽到 3000
-  const msgMax = kind || link ? FB_MSG_MAX : FB_LEGACY_MAX;
-  if (message.length > msgMax) return json({ ok: false, error: '内容太长，请精简到 2000 字以内' }, 400);
-  // 附件先全部校验（数量 / 类型 / 大小），一个不合格就整单拒绝，不会先传一半
-  if (files.length > 3) return json({ ok: false, error: '最多上传 3 个附件' }, 400);
-  if (files.reduce((n,f)=>n+f.size,0)>FEEDBACK_TOTAL_FILE_MAX) return json({ok:false,error:'附件合计不能超过20MB'},400);
-  for (const f of files) {
-    if (!SAFE_ATTACH_TYPE.test(f.type || '')) return json({ ok: false, error: '只支持图片和视频附件' }, 400);
-    if (f.size > FB_FILE_MAX) return json({ ok: false, error: '单个附件不能超过 20MB' }, 400);
-  }
-
-  const tsSecret = String(env.TURNSTILE_SECRET_KEY || '').trim();
-  if (!tsSecret && !turnstileDisabled(env)) return json({ok:false,error:'人机验证未配置，暂停反馈'},503);
-  if (tsSecret) {
-    if (!tsToken) return json({ ok: false, error: '请先完成人机验证' }, 400);
-    const tsOk = await verifyTurnstile(tsToken, tsSecret, request);
-    if (!tsOk) return json({ ok: false, error: '人机验证未通过，请重试' }, 403);
-  }
-
-  if(request.signal.aborted)throw new ResourceError(408,'上传超时，请重试');
-  const clientIp = request.headers.get('cf-connecting-ip') || '';
-  // Atomic shared cooldown immediately before storage, not KV get-then-put.
-  // Failed storage retains the reservation: ambiguous writes cannot be retried
-  // indefinitely to amplify R2 operations. Attempts have a separate entry budget.
-  const admission = await rateTake(env,'youtube_feedback',clientIp,20,600);
-  if(!admission.ok)return json({ok:false,error:admission.msg},admission.status);
-  const uploadBytes=files.reduce((n,f)=>n+f.size,0),day=rlDate(),exp=Date.now()+2*86400000;
-  await resourceSpend(env,`res:feedback:bytes:${day}:ip:${clientIpKey(request)}`,uploadBytes,60*1024*1024,exp);
-  await resourceSpend(env,`res:feedback:bytes:${day}:all`,uploadBytes,512*1024*1024,exp);
-
-  const id = 'fb_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
-  const attachments = [];
-  const uploaded = [];
-  // 任何一步存储失败：把这次已经传上去的附件删掉，返回 JSON 错误（不再抛异常变成 Cloudflare 错误页）
-  const cleanup = async () => {
-    for (const k of uploaded) {
-      try { await env.FEEDBACK_BUCKET.delete(k); } catch {}
-    }
-  };
-  const storageFail = () => json({ ok: false, code: 'STORAGE_FAILED', error: '存储失败，请稍后重试' }, 500);
-  if (files.length) {
-    // 没绑 R2（FEEDBACK_BUCKET）：明确告诉用户附件暂不可用，文字反馈不受影响
-    if (!env.FEEDBACK_BUCKET)
-      return json({ ok: false, code: 'ATTACH_DISABLED', error: '本站暂未开启附件上传（存储未绑定），请去掉附件只提交文字，或把截图发到联系方式里' }, 503);
-    try {
-      for (const f of files) {
-        const type = f.type || '';
-        const ext =
-          (String(f.name || '').split('.').pop() || 'bin').replace(/[^a-z0-9]/gi, '').slice(0, 8) ||
-          'bin';
-        const key = `fb/${id}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
-        if(request.signal.aborted)throw new ResourceError(408,'上传超时，请重试');
-        const write=env.FEEDBACK_BUCKET.put(key, f.stream(), {httpMetadata:{contentType:type}});
-        try{await rlWithTimeout(write,5000);}catch(e){
-          // A timed-out put may still finish; remove that late object too.
-          void Promise.resolve(write).then(()=>env.FEEDBACK_BUCKET.delete(key)).catch(()=>{});throw e;
-        }
-        uploaded.push(key);
-        attachments.push({ key, type, name: String(f.name || '').slice(0, 80), size: f.size });
-      }
-    } catch {
-      await cleanup();
-      return storageFail();
-    }
-  }
-
-  const record = {
-    id,
-    message: message.slice(0, msgMax),
-    kind,
-    link,
-    contact,
-    page,
-    attachments,
-    ua: (request.headers.get('user-agent') || '').slice(0, 200),
-    ip: clientIp,
-    geo: {
-      country: (originalRequest.cf && originalRequest.cf.country) || '',
-      region: (originalRequest.cf && originalRequest.cf.region) || '',
-      city: (originalRequest.cf && originalRequest.cf.city) || '',
-    },
-    time: new Date().toISOString(),
-  };
-  try {
-    if(request.signal.aborted)throw new ResourceError(408,'上传超时，请重试');
-    const write=env.FEEDBACK_KV.put(id,JSON.stringify(record));
-    try{await rlWithTimeout(write,5000);}catch(e){
-      void Promise.resolve(write).then(()=>env.FEEDBACK_KV.delete?.(id)).catch(()=>{});throw e;
-    }
-  } catch {
-    await cleanup();
-    return storageFail();
-  }
-  return json({ ok: true });
-}
-
-
-async function handleFeedbackList(request, env) {
-  const url = new URL(request.url);
-  if (!(await isAdmin(request, env))) return json({ ok: false, error: '无权访问' }, 403);
-  if (!env.FEEDBACK_KV) return json({ ok: false, error: '未绑定 KV' }, 500);
-  const items = [];
-  for (const prefix of ['fb_', 'feedback_']) {
-    const listed = await env.FEEDBACK_KV.list({ prefix });
-    for (const k of listed.keys) {
-      try {
-        const v = await env.FEEDBACK_KV.get(k.name);
-        if (!v) continue;
-        const it = JSON.parse(v);
-        // 快手站旧版记录：key 是 feedback_<id>，时间字段叫 ts，没有 page
-        if (prefix === 'feedback_') {
-          if (!it.time && it.ts) it.time = new Date(Number(it.ts)).toISOString();
-          if (!it.page || !/^https?:/.test(String(it.page))) it.page = 'https://kuaishoujiexi.pages.dev/';
-          it.id = String(it.id || k.name.slice('feedback_'.length));
-        }
-        items.push(it);
-      } catch {}
-    }
-  }
-  items.sort((a, b) => String(b.time || '').localeCompare(String(a.time || '')));
-  return json({ ok: true, count: items.length, items });
-}
-
-async function handleFeedbackDelete(request, env) {
-  const url = new URL(request.url);
-  if (!(await isAdmin(request, env))) return json({ ok: false, error: '无权访问' }, 403);
-  if (!env.FEEDBACK_KV) return json({ ok: false, error: '未绑定 KV' }, 500);
-  const id = url.searchParams.get('id') || '';
-  if (!/^fb_[a-z0-9_]+$/i.test(id)) return json({ ok: false, error: '参数错误' }, 400);
-  try {
-    const v = (await env.FEEDBACK_KV.get(id)) || (await env.FEEDBACK_KV.get('feedback_' + id));
-    if (v) {
-      const rec = JSON.parse(v);
-      if (env.FEEDBACK_BUCKET && Array.isArray(rec.attachments)) {
-        for (const a of rec.attachments) {
-          try {
-            await env.FEEDBACK_BUCKET.delete(a.key);
-          } catch {}
-        }
-      }
-    }
-  } catch {}
-  await env.FEEDBACK_KV.delete(id);
-  await env.FEEDBACK_KV.delete('feedback_' + id); // 快手旧版记录
-  return json({ ok: true });
-}
-
-async function handleFeedbackFile(request, env) {
-  const url = new URL(request.url);
-  if (!(await isAdmin(request, env))) return new Response('无权访问', { status: 403 });
-  if (!env.FEEDBACK_BUCKET) return new Response('未绑定存储', { status: 500 });
-  const m = url.pathname.match(/^\/api\/fb-file\/(.+)$/);
-  const key = m ? decodeURIComponent(m[1]) : '';
-  if (!key.startsWith('fb/') || key.includes('..')) return new Response('参数错误', { status: 400 });
-  const obj = await env.FEEDBACK_BUCKET.get(key);
-  if (!obj) return new Response('文件不存在', { status: 404 });
-  const headers = new Headers();
-  obj.writeHttpMetadata(headers);
-  // 附件是用户上传的：禁止嗅探、沙箱化；旧数据里不在白名单的类型（如 SVG）一律按附件下载，不在本站域名下渲染
-  if (!SAFE_ATTACH_TYPE.test(headers.get('content-type') || '')) {
-    headers.set('Content-Type', 'application/octet-stream');
-    headers.set('Content-Disposition', 'attachment');
-  }
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
-  headers.set('Referrer-Policy', 'no-referrer');
-  headers.set('Cache-Control', 'private, max-age=3600');
-  return new Response(obj.body, { headers });
-}
-
-const ADMIN_HTML = `<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>反馈管理</title>
-<style>
-*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC",sans-serif;background:#f7f7f8;color:#222}
-.wrap{max-width:640px;margin:0 auto;padding:16px 14px 60px}
-h1{font-size:20px;margin:8px 0 4px}h1 span{font-size:13px;color:#888;font-weight:400}
-.fb{background:#fff;border-radius:12px;padding:12px 14px;margin-top:12px;box-shadow:0 2px 8px rgba(0,0,0,.05)}
-.fb .meta{font-size:12px;color:#999;margin-bottom:6px}
-.fb .site{font-size:11px;color:#ff2442;font-weight:600}
-.fb .msg{font-size:14px;line-height:1.7;white-space:pre-wrap;word-break:break-word}
-.fb button{margin-top:8px;background:#f0f0f2;border:none;border-radius:8px;padding:8px 16px;font-size:13px;color:#c00}
-.empty{text-align:center;color:#aaa;margin-top:40px;font-size:14px}
-</style></head>
-<body><div class="wrap">
-<h1>用户反馈 <span id="count"></span></h1>
-<div style="margin:6px 0 4px"><a href="/dashboard" id="dashLink" style="font-size:13px;color:#FE2C55">📊 数据总览</a></div>
- <a href="#" id="logoutLink" style="font-size:13px;color:#999;margin-left:10px">退出登录</a>
-<script>document.getElementById('logoutLink').onclick = function(e){ e.preventDefault(); fetch('/api/admin/logout', { method: 'POST' }).then(function(){ location.reload(); }); };</script>
-<div id="list">加载中…</div>
-</div><script>
-const esc = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const COUNTRY_ZH = {CN:'中国',US:'美国',JP:'日本',KR:'韩国',HK:'香港',TW:'台湾',MO:'澳门',SG:'新加坡',GB:'英国',DE:'德国',FR:'法国',IT:'意大利',ES:'西班牙',CA:'加拿大',AU:'澳大利亚',NZ:'新西兰',RU:'俄罗斯',IN:'印度',BR:'巴西',MX:'墨西哥',AR:'阿根廷',KR:'韩国',TH:'泰国',MY:'马来西亚',ID:'印度尼西亚',PH:'菲律宾',VN:'越南',TR:'土耳其',AE:'阿联酋',SA:'沙特',EG:'埃及',ZA:'南非',NL:'荷兰',SE:'瑞典',NO:'挪威',FI:'芬兰',DK:'丹麦',PL:'波兰',UA:'乌克兰',CH:'瑞士',AT:'奥地利',BE:'比利时',IE:'爱尔兰',PT:'葡萄牙',GR:'希腊',CZ:'捷克',HU:'匈牙利',RO:'罗马尼亚',IL:'以色列',KZ:'哈萨克斯坦'};
-function geoName(it){
-  const g = it.geo || {};
-  if(!g.country && !g.region && !g.city) return '';
-  const c = COUNTRY_ZH[g.country] || g.country || '';
-  return [c, g.region, g.city].filter(Boolean).join('·');
-}
-const siteName = (p) => {
-  try {
-    const h = new URL(p).hostname.toLowerCase();
-    if (h.includes('tiktok')) return 'TikTok站';
-    if (h.includes('xiaohongshu')) return '小红书站';
-    if (h.includes('douyin')) return '抖音站';
-    if (h.includes('youtube')) return 'YouTube站';
-    if (h.includes('bilibili')) return 'B站站';
-    if (h.includes('kuaishou')) return '快手站';
-    if (h.includes('weibo')) return '微博站';
-    if (h.includes('deepseek')) return 'DeepSeek站';
-    return h;
-  } catch { return ''; }
-};
-async function load() {
-  const box = document.getElementById('list');
-  try {
-    const r = await fetch('/api/feedback/list');
-    const j = await r.json();
-    if (!j.ok) { box.innerHTML = '<div class="empty">加载失败：' + esc(j.error) + '</div>'; return; }
-    document.getElementById('count').textContent = '共 ' + j.count + ' 条';
-    if (!j.items.length) { box.innerHTML = '<div class="empty">暂无反馈</div>'; return; }
-    box.innerHTML = '';
-    for (const it of j.items) {
-      const d = document.createElement('div');
-      d.className = 'fb';
-      const t = new Date(it.time).toLocaleString('zh-CN', { hour12: false });
-      d.innerHTML = '<div class="meta"><span class="site">[' + esc(siteName(it.page)) + ']</span> ' + esc(t) + (it.contact ? ' · ' + esc(it.contact) : '') + (it.ip ? ' · IP: ' + esc(it.ip) : '') + (geoName(it) ? ' (' + esc(geoName(it)) + ')' : '') + '</div>' +
-        (it.kind ? '<div class="kind" style="font-size:12px;color:#ff8a00;margin-bottom:4px">【' + esc(it.kind) + '】</div>' : '') +
-        '<div class="msg">' + esc(it.message) + '</div>' +
-        (it.link ? '<div class="link" style="font-size:12px;color:#888;margin-top:6px;white-space:pre-wrap;word-break:break-all">当前输入：' + esc(it.link) + '</div>' : '');
-      const copyBtn = document.createElement('button');
-      copyBtn.textContent = '📋 复制文本';
-      copyBtn.style.cssText = 'margin-top:8px;background:#f0f0f2;border:none;border-radius:8px;padding:8px 16px;font-size:13px;color:#333;cursor:pointer';
-      copyBtn.onclick = function(){
-        const txt = it.message || '';
-        const done = function(){ copyBtn.textContent = '✅ 已复制'; setTimeout(function(){ copyBtn.textContent = '📋 复制文本'; }, 1500); };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(txt).then(done).catch(function(){ alert('复制失败'); });
-        } else { alert('当前浏览器不支持一键复制'); }
-      };
-      d.appendChild(copyBtn);
-      if (it.attachments && it.attachments.length) {
-        const att = document.createElement('div');
-        for (const a of it.attachments) {
-          const src = '/api/fb-file/' + encodeURIComponent(a.key);
-          const fname = esc(String(a.name || 'attachment'));
-          if (String(a.type || '').startsWith('image/')) {
-            att.innerHTML += '<img src="' + src + '" style="max-width:100%;border-radius:8px;margin-top:8px;display:block" loading="lazy">';
-          } else {
-            att.innerHTML += '<video src="' + src + '" controls playsinline style="max-width:100%;border-radius:8px;margin-top:8px;display:block"></video>';
-          }
-          att.innerHTML += '<a href="' + src + '" download="' + fname + '" style="display:inline-block;margin-top:6px;background:#f0f0f2;border-radius:8px;padding:8px 16px;font-size:13px;color:#333;text-decoration:none">⬇ 下载</a>';
-        }
-        d.appendChild(att);
-      }
-      const btn = document.createElement('button');
-      btn.textContent = '删除';
-      btn.onclick = async () => {
-        if (!confirm('删除这条反馈？')) return;
-        let r = null, j = null;
-        try { r = await fetch('/api/feedback?id=' + encodeURIComponent(it.id), { method: 'DELETE' }); j = await r.json().catch(() => null); } catch (e) {}
-        if (r && (r.status === 401 || r.status === 403)) { alert('登录已过期，请重新登录'); location.href = '/admin'; return; }
-        if (!r || !r.ok || !j || !j.ok) { alert('删除失败：' + ((j && j.error) || (r ? 'HTTP ' + r.status : '网络错误'))); return; }
-        load();
-      };
-      d.appendChild(btn);
-      box.appendChild(d);
-    }
-  } catch (e) { box.innerHTML = '<div class="empty">网络错误</div>'; }
-}
-load();
-<\/script></body></html>`;
-
+// BEGIN shared/backend/dashboard.js
 const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -1814,15 +1416,15 @@ async function load(){
   try{
     const r = await fetch('/api/stats-all');
     const j = await r.json();
-    if(!j.ok){ grid.innerHTML = '<div class="err">加载失败：' + (j.error || '未知错误') + '</div>'; return; }
-    const sites = j.sites;
+    if(!j.ok){ grid.innerHTML = '<div class="err">加载失败：' + escH(j.error || '未知错误') + '</div>'; return; }
+    const sites = j.sites.map(function(s){ return {name:s.name, count:Number(s.count) || 0}; });
     grid.innerHTML = '';
     let sum = 0;
     sites.forEach(function(s, i){
       sum += s.count;
       const d = document.createElement('div');
       d.className = 'card';
-      d.innerHTML = '<div class="name">' + s.name + '</div><div class="num" style="color:' + COLORS[i % COLORS.length] + '">' + s.count + '</div><div class="unit">次解析</div>';
+      d.innerHTML = '<div class="name">' + escH(s.name) + '</div><div class="num" style="color:' + COLORS[i % COLORS.length] + '">' + s.count + '</div><div class="unit">次解析</div>';
       grid.appendChild(d);
     });
     document.getElementById('totalNum').textContent = sum;
@@ -1861,7 +1463,7 @@ async function loadGeo(){
     const j = await r.json();
     if(!j.ok) return;
     const byCountry = j.byCountry || {};
-    const entries = Object.keys(byCountry).map(function(cc){ return {cc:cc, n:byCountry[cc]}; })
+    const entries = Object.keys(byCountry).map(function(cc){ return {cc:cc, n:Number(byCountry[cc]) || 0}; })
       .sort(function(a,b){ return b.n - a.n; });
     const sum = entries.reduce(function(a,e){ return a + e.n; }, 0);
     renderGeoPie(entries, sum);
@@ -1879,7 +1481,7 @@ function renderGeoPie(entries, sum){
     const pct = e.n / sum * 100;
     parts.push(GEO_COLORS[i % GEO_COLORS.length] + ' ' + acc + '% ' + (acc + pct) + '%');
     acc += pct;
-    html += '<div><span class="dot" style="background:' + GEO_COLORS[i % GEO_COLORS.length] + '"></span>' + geoZh(e.cc) + ' ' + e.n + '次 (' + pct.toFixed(1) + '%)</div>';
+    html += '<div><span class="dot" style="background:' + GEO_COLORS[i % GEO_COLORS.length] + '"></span>' + escH(geoZh(e.cc)) + ' ' + e.n + '次 (' + pct.toFixed(1) + '%)</div>';
   });
   pie.style.background = 'conic-gradient(' + parts.join(',') + ')';
   legend.innerHTML = html;
@@ -1893,7 +1495,7 @@ function renderGeoBars(entries){
     const w = Math.max(2, e.n / max * 100);
     const row = document.createElement('div');
     row.className = 'bar-row';
-    row.innerHTML = '<div class="blabel"><span>' + geoZh(e.cc) + '</span><span>' + e.n + '次</span></div>' +
+    row.innerHTML = '<div class="blabel"><span>' + escH(geoZh(e.cc)) + '</span><span>' + e.n + '次</span></div>' +
       '<div class="bar-track"><div class="bar-fill" style="width:' + w + '%;background:' + GEO_COLORS[i % GEO_COLORS.length] + '"></div></div>';
     box.appendChild(row);
   });
@@ -1907,7 +1509,7 @@ function renderPie(sites, sum){
     const pct = s.count / sum * 100;
     parts.push(COLORS[i % COLORS.length] + ' ' + acc + '% ' + (acc + pct) + '%');
     acc += pct;
-    html += '<div><span class="dot" style="background:' + COLORS[i % COLORS.length] + '"></span>' + s.name + ' ' + s.count + '次 (' + pct.toFixed(1) + '%)</div>';
+    html += '<div><span class="dot" style="background:' + COLORS[i % COLORS.length] + '"></span>' + escH(s.name) + ' ' + s.count + '次 (' + pct.toFixed(1) + '%)</div>';
   });
   pie.style.background = 'conic-gradient(' + parts.join(',') + ')';
   legend.innerHTML = html;
@@ -1920,57 +1522,110 @@ function renderBars(sites){
     const w = Math.max(2, s.count / max * 100);
     const row = document.createElement('div');
     row.className = 'bar-row';
-    row.innerHTML = '<div class="blabel"><span>' + s.name + '</span><span>' + s.count + '次</span></div>' +
+    row.innerHTML = '<div class="blabel"><span>' + escH(s.name) + '</span><span>' + s.count + '次</span></div>' +
       '<div class="bar-track"><div class="bar-fill" style="width:' + w + '%;background:' + COLORS[i % COLORS.length] + '"></div></div>';
     box.appendChild(row);
   });
 }
 load();
 <\/script></body></html>`;
+// END shared/backend/dashboard.js
 
-
+// BEGIN shared/backend/admin-stats.js
+const DASHBOARD_SITES = Object.freeze({
+  tiktok: 'TikTok站', xhs: '小红书站', douyin: '抖音站',
+  youtube: 'YouTube站', bilibili: 'B站', kuaishou: '快手站',
+});
+async function aggregateValues(env, prefix) {
+  const out = new Map();
+  try {
+    const { results } = await budgetDeadline(env.PARSE_DB.prepare(
+      'SELECT k,n FROM rate_counter WHERE k>=? AND k<?'
+    ).bind(STATS_KEY + prefix, STATS_KEY + prefix + '~').all());
+    for (const { k, n } of results) out.set(k.slice(STATS_KEY.length), statNumber(n));
+  } catch { /* KV also covers legacy deployments without the aggregate keys. */ }
+  return out;
+}
+async function siteTotal(env, key) {
+  const [totals, legacy] = await Promise.all([aggregateValues(env, key), statKv(env.FEEDBACK_KV, key)]);
+  return Math.max(totals.get(key) || 0, statNumber(legacy));
+}
+async function handleStatsAll(request, env) {
+  if (!(await isAdmin(request, env))) return json({ ok: false, error: '无权访问' }, 403);
+  const ids = Object.keys(DASHBOARD_SITES);
+  const [totals, legacy] = await Promise.all([
+    aggregateValues(env, 'stats_parse_'),
+    Promise.all(ids.map(site => statKv(env.FEEDBACK_KV, 'stats_parse_' + site))),
+  ]);
+  const sites = ids.map((site, i) => ({
+    name: DASHBOARD_SITES[site],
+    count: Math.max(totals.get('stats_parse_' + site) || 0, statNumber(legacy[i])),
+  }));
+  return json({ ok: true, sites });
+}
 
 async function handleParseHistory(request, env) {
-  const url = new URL(request.url);
   if (!(await isAdmin(request, env))) return json({ ok: false, error: '无权访问' }, 403);
-  const siteNames = { tiktok: 'TikTok站', xhs: '小红书站', douyin: '抖音站', youtube: 'YouTube站', bilibili: 'B站站', kuaishou: '快手站' };
-  const all = [];
-  if (env.FEEDBACK_KV) {
-    for (const site of Object.keys(siteNames)) {
-      try {
-        const raw = await env.FEEDBACK_KV.get('parsehist_' + site);
-        const hist = raw ? JSON.parse(raw) : [];
-        if (Array.isArray(hist)) for (const h of hist) all.push({ site: siteNames[site], ...h });
-      } catch {}
-    }
-  }
-  all.sort((a, b) => (b.t || 0) - (a.t || 0));
+  const histories = await Promise.all(Object.entries(DASHBOARD_SITES).map(async ([site, name]) => {
+    try {
+      const raw = await statKv(env.FEEDBACK_KV, 'parsehist_' + site);
+      const history = JSON.parse(raw || '[]');
+      if (Array.isArray(history)) return history.slice(0, 20).map(item => ({ ...item, site: name }));
+    } catch { /* A malformed history must not suppress other sites. */ }
+    return [];
+  }));
+  const all = histories.flat().sort((a, b) => statNumber(b.t) - statNumber(a.t));
   return json({ ok: true, items: all.slice(0, 50) });
 }
 
-/* ================= 解析者归属地分布 ================= */
+async function legacyGeography(kv) {
+  const out = new Map();
+  if (!kv) return out;
+  let cursor;
+  do {
+    const page = await kv.list({ prefix: 'geoparse_', cursor });
+    const keys = page.keys.map(key => key.name).filter(key => /^geoparse_[a-z]+_[A-Z]{2}$/.test(key));
+    // Workers KV accepts up to 100 text keys in one read. Keep a bounded
+    // parallel fallback for older bindings without multi-key reads.
+    for (let i = 0; i < keys.length; i += 100) {
+      const group = keys.slice(i, i + 100);
+      let values;
+      try { values = await kv.get(group); } catch {}
+      if (values instanceof Map) {
+        for (const [key, value] of values) out.set(key, statNumber(value));
+      } else {
+        for (let j = 0; j < group.length; j += 20) {
+          await Promise.all(group.slice(j, j + 20).map(async key => {
+            out.set(key, statNumber(await statKv(kv, key)));
+          }));
+        }
+      }
+    }
+    if (page.list_complete || !page.cursor || page.cursor === cursor) break;
+    cursor = page.cursor;
+  } while (cursor);
+  return out;
+}
+
 async function handleGeoStats(request, env) {
-  const url = new URL(request.url);
   if (!(await isAdmin(request, env))) return json({ ok: false, error: '无权访问' }, 403);
   const byCountry = {};
-  const bySite = { tiktok: {}, xhs: {}, douyin: {}, youtube: {}, bilibili: {}, kuaishou: {} };
-  if (env.FEEDBACK_KV) {
-    try {
-      const listed = await env.FEEDBACK_KV.list({ prefix: 'geoparse_' });
-      for (const k of listed.keys) {
-        const m = k.name.match(/^geoparse_(tiktok|xhs|douyin|youtube|bilibili|kuaishou)_([A-Z]{2})$/);
-        if (!m) continue;
-        const n = Number((await env.FEEDBACK_KV.get(k.name)) || 0);
-        if (!n) continue;
-        const site = m[1], cc = m[2];
-        byCountry[cc] = (byCountry[cc] || 0) + n;
-        bySite[site][cc] = (bySite[site][cc] || 0) + n;
-      }
-    } catch {}
+  const bySite = Object.fromEntries(Object.keys(DASHBOARD_SITES).map(site => [site, {}]));
+  const [totals, legacy] = await Promise.all([
+    aggregateValues(env, 'geoparse_'),
+    legacyGeography(env.FEEDBACK_KV).catch(() => new Map()),
+  ]);
+  for (const [key, value] of legacy) totals.set(key, Math.max(totals.get(key) || 0, value));
+  for (const [key, n] of totals) {
+    const match = /^geoparse_([a-z]+)_([A-Z]{2})$/.exec(key);
+    if (!match || !Object.hasOwn(bySite, match[1]) || !n) continue;
+    const [, site, cc] = match;
+    byCountry[cc] = (byCountry[cc] || 0) + n;
+    bySite[site][cc] = n;
   }
   return json({ ok: true, byCountry, bySite });
 }
-
+// END shared/backend/admin-stats.js
 
 /* ================= 每日解析配额 ================= */
 async function handleParseQuota(request, env) {
@@ -1980,29 +1635,6 @@ async function handleParseQuota(request, env) {
   return json(christmasUnlimited(rlDate())
     ? { ok: true, unlimited: true, limit: null, used, remaining: null }
     : { ok: true, limit: DAILY_LIMIT, used, remaining: Math.max(0, DAILY_LIMIT - used) });
-}
-
-/* ================= 数据总览 ================= */
-async function handleStatsAll(request, env) {
-  const url = new URL(request.url);
-  if (!(await isAdmin(request, env))) return json({ ok: false, error: '无权访问' }, 403);
-  const sites = [
-    { key: 'stats_parse_tiktok', name: 'TikTok站' },
-    { key: 'stats_parse_xhs', name: '小红书站' },
-    { key: 'stats_parse_douyin', name: '抖音站' },
-    { key: 'stats_parse_youtube', name: 'YouTube站' },
-    { key: 'stats_parse_bilibili', name: 'B站站' },
-    { key: 'stats_parse_kuaishou', name: '快手站' },
-  ];
-  const result = [];
-  for (const s of sites) {
-    let n = 0;
-    if (env.FEEDBACK_KV) {
-      try { n = Number((await env.FEEDBACK_KV.get(s.key)) || 0); } catch {}
-    }
-    result.push({ name: s.name, count: n });
-  }
-  return json({ ok: true, sites: result });
 }
 
 /* ================= 1080P 直连 InnerTube（多客户端轮换，拿高清无声流 + 音频，给浏览器合并用） ================= */
@@ -2036,25 +1668,28 @@ const YT_COOKIE_KEYS = new Set(YT_COOKIE_CLIENTS.map((c) => c.key));
 // 机器人墙重试时先打曾经能出 720P 的 IOS，再打另外两个匿名客户端。
 const YT_BOT_RETRY_CLIENTS = [YT_CLIENTS[1], YT_CLIENTS[2], YT_CLIENTS[0]];
 
-let ytVisitorCache = '';
-// opts.cookie：带登录态取 visitor 时把 Cookie 一并带上，避免匿名 visitor 和会话对不上。
-// opts.force：机器人墙重试必须重新取，不能复用上一轮可能已经被标脏的 visitor。
-async function ytVisitorData(opts = {}) {
-  const cookie = opts.cookie || '';
-  if (!opts.force && !cookie && ytVisitorCache) return ytVisitorCache;
+// Bound both headers and JSON bodies. A paused download or superseded HD
+// lookup stops the in-flight fetch and prevents further client retries.
+async function ytTimedRequest(lifetime, timeout, run) {
+  const remaining = Math.min(timeout, (lifetime.deadline ?? Infinity) - Date.now());
+  if (remaining <= 0 || lifetime.signal.aborted) throw new Error('请求已取消或超时');
+  const timer = resourceDeadline(lifetime, remaining);
+  try { return await run(timer.signal); }
+  finally { timer.close(); }
+}
+
+// All callers need fresh visitor data. Keep it local to this attempt.
+async function ytVisitorData(cookie, lifetime) {
   try {
     const headers = { 'User-Agent': UA_PC };
     if (cookie) headers.Cookie = cookie;
-    const r = await fetch('https://www.youtube.com/sw.js_data', { headers });
-    const t = await r.text();
+    const t = await ytTimedRequest(lifetime, ytHdTiming.requestTimeoutMs, async signal => {
+      const r = await fetchFixedOrigin('https://www.youtube.com/sw.js_data', { headers, signal });
+      return r.text();
+    });
     const m = t.match(/"(Cg[A-Za-z0-9_%-]{20,})"/);
-    const vd = m ? decodeURIComponent(m[1]) : '';
-    if (!cookie) ytVisitorCache = vd;
-    return vd;
-  } catch {
-    if (!cookie) ytVisitorCache = '';
-    return '';
-  }
+    return m ? decodeURIComponent(m[1]) : '';
+  } catch { return ''; }
 }
 
 // YouTube 用同一个 status=LOGIN_REQUIRED 表示两件事，必须看 reason：
@@ -2212,7 +1847,7 @@ export function ytHdFailureBody(state) {
   };
 }
 
-async function ytPlayer(vid, c, visitorData, auth) {
+async function ytPlayer(vid, c, visitorData, auth, lifetime) {
   const headers = {
     'Content-Type': 'application/json',
     'User-Agent': c.ua,
@@ -2244,8 +1879,12 @@ async function ytPlayer(vid, c, visitorData, auth) {
     videoId: vid, contentCheckOk: true, racyCheckOk: true,
   };
   if (auth?.poToken) body.serviceIntegrityDimensions = { poToken: auth.poToken };
-  const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', { method: 'POST', headers, body: JSON.stringify(body) });
-  return r.json();
+  return ytTimedRequest(lifetime, ytHdTiming.requestTimeoutMs, async signal => {
+    const r = await fetchFixedOrigin('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST', headers, body: JSON.stringify(body), signal,
+    });
+    return r.json();
+  });
 }
 
 const HD_TARGET = 1080;
@@ -2353,6 +1992,8 @@ function hdSuccessJson(vid, client, j, pair) {
 export const ytHdTiming = {
   botRetryDelaysMs: [400, 1000],
   probeTimeoutMs: 3000,
+  requestTimeoutMs: 6000,
+  lookupTimeoutMs: 24000,
 };
 
 // ---- 直链尾部探测 ----
@@ -2365,9 +2006,7 @@ export function directProbeRange(size) {
   if (n >= 2048) return 'bytes=' + (n - 1024) + '-' + (n - 1);
   return 'bytes=' + DIRECT_PROBE_FALLBACK_OFFSET + '-' + (DIRECT_PROBE_FALLBACK_OFFSET + 1023);
 }
-async function probeDirectUrl(url, size, ua, cookie) {
-  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), ytHdTiming.probeTimeoutMs) : null;
+async function probeDirectUrl(url, size, ua, cookie, lifetime) {
   try {
     const headers = { 'User-Agent': ua || UA_PC, Accept: '*/*', Range: directProbeRange(size) };
     if (cookie) {
@@ -2375,22 +2014,22 @@ async function probeDirectUrl(url, size, ua, cookie) {
       headers.Referer = 'https://www.youtube.com/';
       headers.Origin = 'https://www.youtube.com';
     }
-    const r = await fetch(url, { headers, signal: ctrl ? ctrl.signal : undefined });
+    const r = await ytTimedRequest(lifetime, ytHdTiming.probeTimeoutMs, signal =>
+      fetchAllowedHops(url, { headers, signal }, isAllowedMediaHost));
+    if (!r) return { limited: true, status: 403 };
     try { if (r.body) await r.body.cancel(); } catch { /* ignore */ }
     if (r.status === 401 || r.status === 403 || r.status === 410) return { limited: true, status: r.status };
     return { limited: false, status: r.status };
   } catch {
     return { limited: false, status: 0 };
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
 // 画面和声音（若有）都探一遍；任一条受限就算这组直链受限。
-async function probeHdHit(hit, auth) {
+async function probeHdHit(hit, auth, lifetime) {
   const c = hit.client;
   const cookie = YT_COOKIE_KEYS.has(c.key) && auth.cookie ? auth.cookie : '';
   const streams = [hit.pair.video, hit.pair.audio].filter(Boolean);
-  const res = await Promise.all(streams.map((f) => probeDirectUrl(f.url, f.contentLength, c.ua, cookie)));
+  const res = await Promise.all(streams.map((f) => probeDirectUrl(f.url, f.contentLength, c.ua, cookie, lifetime)));
   const bad = res.find((r) => r.limited);
   return bad ? { ok: false, status: bad.status } : { ok: true };
 }
@@ -2407,7 +2046,7 @@ async function ytHdOnce(vid, c, visitorData, auth, tried, state) {
   const tag = c.key + (visitorData ? '+vd' : '') + (auth?.cookie ? '+ck' : '');
   let j;
   try {
-    j = await ytPlayer(vid, c, visitorData, auth);
+    j = await ytPlayer(vid, c, visitorData, auth, state);
   } catch {
     tried.push(tag + ':err');
     return null;
@@ -2431,10 +2070,11 @@ async function ytHdOnce(vid, c, visitorData, auth, tried, state) {
 async function runClientList(vid, clients, auth, tried, state, opts = {}) {
   let best = opts.best || null;
   const rounds = opts.rounds == null ? 2 : opts.rounds;
-  for (let round = 0; round < rounds; round++) {
+  for (let round = 0; round < rounds && Date.now() < state.deadline; round++) {
     const wantVisitor = !!(opts.withVisitor || round > 0);
-    const vd = wantVisitor ? await ytVisitorData({ cookie: opts.visitorCookie || '', force: true }) : '';
+    const vd = wantVisitor ? await ytVisitorData(opts.visitorCookie || '', state) : '';
     for (const c of clients) {
+      if (state.signal.aborted || Date.now() >= state.deadline) return best;
       const hit = await ytHdOnce(vid, c, vd, auth, tried, state);
       if (!hit) continue;
       if (pairBeats(
@@ -2450,10 +2090,11 @@ async function runClientList(vid, clients, auth, tried, state, opts = {}) {
 async function handleYtHd(request, env) {
   const u = new URL(request.url);
   const src = u.searchParams.get('url') || '';
-  const m = src.match(/(?:[?&]v=|youtu\.be\/|shorts\/|embed\/|live\/)([A-Za-z0-9_-]{11})/) || src.match(/^([A-Za-z0-9_-]{11})$/);
-  if (!m) return json({ ok: false, error: '没找到视频 ID' }, 400);
-  const vid = m[1];
-  const xrl = await ytExtraTake(request, env, 'hd', vid);
+  const isId = YT_VIDEO_ID.test(src);
+  if (!isId && !isYouTubeUrl(src)) return json({ ok: false, error: '只支持 HTTPS YouTube 链接' }, 400);
+  const vid = isId ? src : extractVideoId(src);
+  if (!vid) return json({ ok: false, error: '没找到视频 ID' }, 400);
+  const xrl = await ytExtraTake(request, env, vid);
   if (!xrl.ok) {
     const response = json({ ok: false, code: 'RATE_LIMITED', error: xrl.msg }, xrl.status);
     if (xrl.retryAfter) response.headers.set('Retry-After', String(xrl.retryAfter));
@@ -2463,16 +2104,15 @@ async function handleYtHd(request, env) {
   const tried = [];
   const state = {
     sawLogin: false, sawBot: false, sawAge: false, loginReason: '', otherReason: '',
-    cookiesConfigured: !!auth.cookie,
+    cookiesConfigured: !!auth.cookie, signal: request.signal, deadline: Date.now() + ytHdTiming.lookupTimeoutMs,
   };
-  ytVisitorCache = '';
   const anonAuth = { poToken: auth.poToken };
   let best = await runClientList(vid, YT_CLIENTS, anonAuth, tried, state, { rounds: 2 });
   // 年龄墙重试匿名客户端没有用。只有纯机器人墙、而且现在一个流都没有，才退避重试。
   if (!best && state.sawBot && !state.sawAge) {
     for (const delay of ytHdTiming.botRetryDelaysMs) {
+      if (state.signal.aborted || Date.now() + delay >= state.deadline) break;
       await sleepMs(delay);
-      ytVisitorCache = '';
       best = await runClientList(vid, YT_BOT_RETRY_CLIENTS, anonAuth, tried, state, { rounds: 1, withVisitor: true });
       if (best) break;
     }
@@ -2486,7 +2126,7 @@ async function handleYtHd(request, env) {
     if (cookieBest) best = cookieBest;
   }
   if (best) {
-    const probe = await probeHdHit(best, auth);
+    const probe = await probeHdHit(best, auth, state);
     if (probe.ok) return hdSuccessJson(vid, best.client, best.j, best.pair);
     tried.push(best.client.key + ':direct' + probe.status);
     for (const key of YT_DIRECT_FALLBACK_KEYS) {
@@ -2496,7 +2136,7 @@ async function handleYtHd(request, env) {
       const cAuth = YT_COOKIE_KEYS.has(key) && auth.cookie ? auth : anonAuth;
       const hit = await ytHdOnce(vid, c, '', cAuth, tried, state);
       if (!hit) continue;
-      const p2 = await probeHdHit(hit, auth);
+      const p2 = await probeHdHit(hit, auth, state);
       if (p2.ok) return hdSuccessJson(vid, hit.client, hit.j, hit.pair);
       tried.push(key + ':direct' + p2.status);
     }
@@ -2835,8 +2475,8 @@ async function handleYt1080Start(request, env) {
   const modeRaw = reqUrl.searchParams.get('mode') || 'merged';
   const mode = modeRaw === 'silent' ? 'silent' : 'merged';
   try {
-    const resp = await fetch(mergeBase(env) + '/yt1080-jobs', {
-      method: 'POST',
+    const resp = await fetchFixedOrigin(mergeBase(env) + '/yt1080-jobs', {
+      method: 'POST', signal: AbortSignal.timeout(15000),
       headers: { 'Content-Type': 'application/json', 'X-Merge-Token': token, 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Accept': 'application/json' },
       body: JSON.stringify({
         url: safeYtUrl,
@@ -2848,7 +2488,7 @@ async function handleYt1080Start(request, env) {
       }),
     });
     await mergeRate.settle(resp.ok); // 只有 EC2 真正接下任务才保留占位（拒绝 / 排队满 / 5xx 退还）
-    return mergePassthrough(resp);
+    return await mergePassthrough(resp);
   } catch (e) {
     // A lost response does not prove the upstream rejected the job. Retain quota
     // and cooldown on network failures to prevent ambiguous retries duplicating work.
@@ -2875,29 +2515,44 @@ function resourceDb(env) {
   if (!env?.PARSE_DB || typeof env.PARSE_DB.prepare !== 'function') throw new ResourceError(503, RL_BUSY.msg);
   return env.PARSE_DB;
 }
-export async function resourceSpend(env, key, amount, limit, exp) {
+// Gate all counters in a single statement. A rejected IP shouldn't be
+// able to exhaust the shared site budget by repeating a denied request.
+async function spendTogether(env, costs, exp) {
   const db = resourceDb(env);
-  if (!Number.isSafeInteger(amount) || amount < 0 || amount > limit) throw new ResourceError(413, '请求数据量过大，请分段下载或缩小附件');
+  for (const [,amount,limit] of costs) {
+    if (!Number.isSafeInteger(amount) || amount < 0 || amount > limit)
+      throw new ResourceError(413, '请求数据量过大，请分段下载');
+  }
   let got;
   try {
     got = await rlWithTimeout(db.prepare(
-      'INSERT INTO rate_counter(k,n,last,exp) VALUES(?,?,?,?) ON CONFLICT(k) DO UPDATE SET n=n+excluded.n,last=excluded.last WHERE rate_counter.n+excluded.n<=? RETURNING n'
-    ).bind(key,amount,Date.now(),exp,limit).first(),RL_TIMEOUT_MS);
+      'WITH costs(k,amount,cap) AS (VALUES ' + costs.map(() => '(?,?,?)').join(',') + '), ' +
+      'denied AS MATERIALIZED (SELECT 1 FROM costs c JOIN rate_counter r ON r.k=c.k WHERE r.n+c.amount>c.cap LIMIT 1) ' +
+      'INSERT INTO rate_counter(k,n,last,exp) SELECT k,amount,?,? FROM costs WHERE NOT EXISTS(SELECT 1 FROM denied) ' +
+      'ON CONFLICT(k) DO UPDATE SET n=n+excluded.n,last=excluded.last RETURNING n'
+    ).bind(...costs.flat(), Date.now(), exp).first(), RL_TIMEOUT_MS);
   } catch { throw new ResourceError(503, RL_BUSY.msg); }
   if (!got) throw new ResourceError(429, '请求或流量额度已达上限，请稍后再试');
+}
+
+export function resourceSpend(env, key, amount, limit, exp) {
+  return spendTogether(env, [[key,amount,limit]], exp);
 }
 async function resourceRate(request, env, kind, id = '') {
   const ip = clientIpKey(request);
   if (!ip) throw new ResourceError(503, RL_BUSY.msg);
-  const minute = Math.floor(Date.now()/60000), day = rlDate(), exp = Date.now()+2*86400000;
-  const limits = kind === 'status' ? [MERGE_READ_POLICY.statusPerMinute,MERGE_READ_POLICY.statusGlobalMinute] : kind === 'feedback' ? [6,60] : [MERGE_READ_POLICY.filePerMinute,MERGE_READ_POLICY.fileGlobalMinute];
-  await resourceSpend(env,`res:${kind}:m:${minute}:ip:${ip}`,1,limits[0],exp);
-  await resourceSpend(env,`res:${kind}:m:${minute}:all`,1,limits[1],exp);
-  if (kind === 'file') {
-    await resourceSpend(env,`res:file:d:${day}:job:${id}`,1,MERGE_READ_POLICY.filePerJobDay,exp);
-    await resourceSpend(env,`res:file:d:${day}:ip:${ip}`,1,MERGE_READ_POLICY.filePerDay,exp);
-    await resourceSpend(env,`res:file:d:${day}:all`,1,MERGE_READ_POLICY.fileGlobalDay,exp);
-  }
+  const now = Date.now(), minute = Math.floor(now/60000), day = rlDate(now);
+  const policy = MERGE_READ_POLICY;
+  const costs = [
+    ['res:' + kind + ':m:' + minute + ':ip:' + ip, 1, kind === 'status' ? policy.statusPerMinute : policy.filePerMinute],
+    ['res:' + kind + ':m:' + minute + ':all', 1, kind === 'status' ? policy.statusGlobalMinute : policy.fileGlobalMinute]
+  ];
+  if (kind === 'file') costs.push(
+    ['res:file:d:' + day + ':job:' + id, 1, policy.filePerJobDay],
+    ['res:file:d:' + day + ':ip:' + ip, 1, policy.filePerDay],
+    ['res:file:d:' + day + ':all', 1, policy.fileGlobalDay]
+  );
+  await spendTogether(env, costs, now + 2 * 86400000);
 }
 // Leases cover the fetch, prefix probe and entire response, not just headers.
 // Cancellation is requested before a slot is released; a hard deadline bounds
@@ -2906,61 +2561,89 @@ export async function resourceLease(request, env, kind, perIp, globalMax, durati
   const db=resourceDb(env), ip=clientIpKey(request);
   if (!ip) throw new ResourceError(503, RL_BUSY.msg);
   const now=Date.now(), expiry=now+durationMs+5000, owner=(()=>{const a=crypto.getRandomValues(new Uint32Array(2));return a[0]*65536+(a[1]&65535);})();
-  const keys=[];
-  const release=async()=>{
-    for(const key of keys.splice(0)) {
-      try { await rlWithTimeout(db.prepare('DELETE FROM rate_counter WHERE k=? AND n=?').bind(key,owner).run(),RL_TIMEOUT_MS); }
-      catch { /* Retain bounded lease on cleanup failure. */ }
-    }
+  const keys = [];
+  const release = async () => {
+    if (!keys.length) return;
+    const active = keys.splice(0);
+    try {
+      const del = db.prepare('DELETE FROM rate_counter WHERE k IN (' + active.map(() => '?').join(',') + ') AND n=?');
+      await rlWithTimeout(del.bind(...active, owner).run(), RL_TIMEOUT_MS);
+    } catch { /* Retain bounded lease on cleanup failure. */ }
   };
   try {
-    for(const [scope,max] of [[`ip:${ip}`,perIp],['all',globalMax]]) {
-      let found=false;
-      for(let i=0;i<max;i++) {
-        const key=`res:lease:${kind}:${scope}:${i}`;
-        const row=await rlWithTimeout(db.prepare(
-          'INSERT INTO rate_counter(k,n,last,exp) VALUES(?,?,?,?) ON CONFLICT(k) DO UPDATE SET n=excluded.n,last=excluded.last,exp=excluded.exp WHERE rate_counter.exp<=? RETURNING n'
-        ).bind(key,owner,now,expiry,now).first(),RL_TIMEOUT_MS);
-        if(row) { keys.push(key); found=true; break; }
-      }
-      if(!found) throw new ResourceError(429,'同时处理的请求过多，请稍后重试');
-    }
+    const base = 'res:lease:' + kind + ':';
+    const rows = await d1Returning(db, [
+      claimLease(db, base + 'ip:' + ip + ':', perIp, owner, now, expiry),
+      claimLease(db, base + 'all:', globalMax, owner, now, expiry)
+    ]);
+    for (const row of rows) if (row?.k) keys.push(row.k);
+    if (keys.length !== 2) throw new ResourceError(429, '同时处理的请求过多，请稍后重试');
     return {release};
   } catch(e) { await release(); throw e instanceof ResourceError ? e : new ResourceError(503,RL_BUSY.msg); }
 }
-function resourceDeadline(request, ms) {
-  const ctrl=new AbortController();
-  const onAbort=()=>ctrl.abort(request.signal.reason);
-  request.signal.addEventListener('abort',onAbort,{once:true});
-  if(request.signal.aborted)onAbort();
-  const timer=setTimeout(()=>ctrl.abort(new Error('请求超时，请重试或继续下载')),ms);
-  return {signal:ctrl.signal,abort:()=>ctrl.abort(),close:()=>{clearTimeout(timer);request.signal.removeEventListener('abort',onAbort);}};
-}
-async function holdResourceResponse(resp, lease, deadline) {
-  if(!resp.body) { deadline.close(); await lease.release(); return resp; }
-  const reader=resp.body.getReader();let done=false,controller;
-  const finish=async()=>{if(done)return;done=true;deadline.signal.removeEventListener('abort',abort);deadline.close();await lease.release();};
-  const abort=()=>{
-    try { controller?.error(new Error('下载中断，请继续下载')); } catch {}
-    void reader.cancel('resource deadline').catch(()=>{}).then(finish);
+// One bounded signal links client cancellation and the upstream deadline.
+// Closing the timer after a fetch keeps the body available to the stream lease.
+function resourceDeadline({signal}, ms) {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal.reason);
+  signal.addEventListener('abort', onAbort, {once:true});
+  if (signal.aborted) onAbort();
+  const timer = setTimeout(() => controller.abort(new Error('请求超时，请重试或继续下载')), ms);
+  return {
+    signal: controller.signal,
+    close() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    }
   };
-  const body=new ReadableStream({
-    start(c){controller=c;deadline.signal.addEventListener('abort',abort,{once:true});if(deadline.signal.aborted)abort();},
-    async pull(c){try{const r=await reader.read();if(done)return;if(r.done){await finish();c.close();}else c.enqueue(r.value);}catch(e){await finish();try{c.error(e);}catch{}}},
-    async cancel(reason){try{await reader.cancel(reason);}finally{await finish();}}
-  },{highWaterMark:0});
-  return new Response(body,resp);
 }
-async function mergeReadBytes(request,env,amount) {
-  const day=rlDate(),ip=clientIpKey(request),exp=Date.now()+2*86400000;
-  await resourceSpend(env,`res:file:bytes:${day}:ip:${ip}`,amount,MERGE_READ_POLICY.bytesPerIpDay,exp);
-  await resourceSpend(env,`res:file:bytes:${day}:all`,amount,MERGE_READ_POLICY.bytesGlobalDay,exp);
+// Media requests and finished merge files have separate admission limits but
+// the same lifetime. Release exactly once, after EOF, cancellation or failure.
+function holdResourceResponse(resp, lease, deadline) {
+  const reader = resp.body.getReader();
+  let finished = false, controller;
+  const finish = async () => {
+    if (finished) return;
+    finished = true;
+    deadline.close();
+    deadline.signal.removeEventListener('abort', abort);
+    await lease.release();
+  };
+  const abort = () => {
+    if (finished) return;
+    try { controller.error(new Error('下载已中断，请继续下载')); } catch {}
+    void reader.cancel('download aborted').catch(() => {}).then(finish);
+  };
+  const body = new ReadableStream({
+    start(c) {
+      controller = c;
+      deadline.signal.addEventListener('abort', abort, {once:true});
+      if (deadline.signal.aborted) abort();
+    },
+    async pull(c) {
+      try {
+        const chunk = await reader.read();
+        if (finished) return;
+        if (chunk.done) { await finish(); c.close(); }
+        else c.enqueue(chunk.value);
+      } catch(e) { await finish(); try { c.error(e); } catch {} }
+    },
+    async cancel(reason) { try { await reader.cancel(reason); } finally { await finish(); } }
+  }, {highWaterMark:0});
+  return new Response(body, resp);
+}
+async function mergeReadBytes(request, env, amount) {
+  const now = Date.now(), base = 'res:file:bytes:' + rlDate(now) + ':';
+  await spendTogether(env, [
+    [base + 'ip:' + clientIpKey(request), amount, MERGE_READ_POLICY.bytesPerIpDay],
+    [base + 'all', amount, MERGE_READ_POLICY.bytesGlobalDay]
+  ], now + 2 * 86400000);
 }
 // Reserve declared bytes BEFORE any body read, including the extra prefix.
 // Missing length reserves the full bounded stream allowance. No refund on cancel:
 // this is an admission budget, not a billing counter attackers can race/refund.
 async function mergeFileFetch(request,env,url,init) {
-  const resp=await fetch(url,init);
+  const resp=await fetchFixedOrigin(url,init);
   if(!resp.ok || !resp.body || /json|html/i.test(resp.headers.get('Content-Type')||'')) return resp;
   try {
     // fetch exposes decoded bytes for encoded bodies: compressed length is not a byte budget.
@@ -3069,8 +2752,10 @@ async function handleYt1080File(request,env) {
     lease=await resourceLease(request,env,'merge-file',MERGE_READ_POLICY.streamsPerIp,MERGE_READ_POLICY.streamsGlobal,MERGE_READ_POLICY.streamMs);
     deadline=resourceDeadline(request,MERGE_READ_POLICY.streamMs);
     const resp=await handleYt1080FileUnchecked(new Request(request,{signal:deadline.signal}),env);
-    if(!resp.ok)return resp;
-    const result=await holdResourceResponse(resp,lease,deadline);held=true;return result;
+    if (!resp.ok || !resp.body) return resp;
+    const result = holdResourceResponse(resp, lease, deadline);
+    held = true;
+    return result;
   }catch(e){return resourceResponse(e);}finally{if(!held){deadline?.close();if(lease)await lease.release();}}
 }
 
@@ -3088,7 +2773,7 @@ async function handleYt1080StatusUnchecked(request, env) {
   const token = mergeToken(env);
   if (!token) return json({ ok: false, error: '未配置合并服务口令' }, 500);
   try {
-    const resp = await fetch(mergeBase(env) + '/yt1080-jobs/' + encodeURIComponent(id), {
+    const resp = await fetchFixedOrigin(mergeBase(env) + '/yt1080-jobs/' + encodeURIComponent(id), {
       signal: request.signal,
       headers: { 'X-Merge-Token': token, 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', 'Accept': 'application/json' },
     });
@@ -3160,7 +2845,7 @@ async function handleYt1080FileUnchecked(request, env) {
     }
     const headers = new Headers(resp.headers);
     let fname = dispositionFilename(resp.headers.get('content-disposition') || '');
-    fname = fname.replace(/["\r\n\\/]/g, '').slice(0, 80);
+    if (fname) fname = ytdlFilename(fname);
     // 只在没有上游文件名时补一个；确认是 MP4 才补 .mp4，不把别的容器改名成 .mp4。
     if (!fname) fname = 'youtube_' + id.replace(/[^\w-]/g, '').slice(0, 24) + (sn.kind === 'mp4' ? '.mp4' : '');
     const ascii = fname.replace(/[^\x20-\x7e]/g, '_');
@@ -3214,11 +2899,15 @@ export function sanitizeServerStatus(raw) {
   if (running === null) running = statusNum(r.running);
   if (queued === null) queued = statusNum(r.queued);
   const uptime = statusNum(r.uptimeSec);
+  const maxConcurrent = statusNum(j.max_concurrent) ?? statusNum(r.max_concurrent);
+  const maxQueue = statusNum(j.max_queue) ?? statusNum(r.max_queue);
   return {
     mem: { total: memTotal, used: memUsed, percent: statusPct(memUsed, memTotal, statusNum(m.percent)) },
     cpu: { load1, load5, load15, cores, percent: cpuPct },
     disk: { total: diskTotal, used: diskUsed, percent: statusPct(diskUsed, diskTotal, statusNum(d.percent)) },
     uptimeSec: uptime === null ? null : Math.floor(uptime),
+    max_concurrent: maxConcurrent === null ? null : Math.floor(maxConcurrent),
+    max_queue: maxQueue === null ? null : Math.floor(maxQueue),
     jobs: { running: running === null ? null : Math.floor(running), queued: queued === null ? null : Math.floor(queued) },
   };
 }
@@ -3287,7 +2976,7 @@ export async function fetchServerStatus(env, opts) {
     let resp;
     try {
       resp = await fetch(mergeBase(env) + '/status', {
-        method: 'GET',
+        method: 'GET', redirect: 'manual',
         headers: { 'X-Merge-Token': token, 'Accept': 'application/json', 'User-Agent': 'yt-site-status/1' },
         signal: ctrl.signal,
       });
@@ -3326,20 +3015,20 @@ export function _resetServerStatusCache() {
 }
 
 // 先查 Cache API，没有再问 EC2 并写回缓存。整个过程只在单飞 Promise 里跑一次。
-async function loadServerStatus(request, env, ctx) {
+async function loadCachedStatus(request, env, ctx, path, ttl, load) {
   const cache = typeof caches !== 'undefined' && caches && caches.default ? caches.default : null;
-  const cacheKey = new Request(new URL('/api/server-status', request.url).toString(), { method: 'GET' });
+  const cacheKey = new Request(new URL(path, request.url).toString(), { method: 'GET' });
   if (cache) {
     try {
       const hit = await cache.match(cacheKey);
       if (hit) return await hit.json();
     } catch {}
   }
-  const body = await fetchServerStatus(env);
+  const body = await load(env);
   if (cache) {
     try {
       const p = cache.put(cacheKey, new Response(JSON.stringify(body), {
-        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=' + SERVER_STATUS_TTL },
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=' + ttl },
       }));
       if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p.catch(() => {})); else await p;
     } catch {}
@@ -3354,7 +3043,7 @@ async function handleServerStatus(request, env, ctx) {
   if (!fresh) {
     // 同步登记，后续并发请求直接复用这个 Promise
     const e = { done: false, at: 0, promise: null };
-    e.promise = loadServerStatus(request, env, ctx).then(
+    e.promise = loadCachedStatus(request, env, ctx, '/api/server-status', SERVER_STATUS_TTL, fetchServerStatus).then(
       (body) => { e.done = true; e.at = Date.now(); return body; },
       (err) => { if (serverStatusMemo.get(memoKey) === e) serverStatusMemo.delete(memoKey); throw err; },
     );
@@ -3413,7 +3102,7 @@ export async function fetchQueue(env, opts) {
     let resp;
     try {
       resp = await fetch(mergeBase(env) + '/queue', {
-        method: 'GET',
+        method: 'GET', redirect: 'manual',
         headers: { 'Accept': 'application/json', 'User-Agent': 'yt-site-queue/1' },
         signal: ctrl.signal,
       });
@@ -3449,7 +3138,7 @@ async function handleQueue(request, env, ctx) {
     queueMemo.key = memoKey;
     queueMemo.done = false;
     queueMemo.at = 0;
-    const p = fetchQueue(env).then(
+    const p = loadCachedStatus(request, env, ctx, '/api/queue', QUEUE_TTL, fetchQueue).then(
       (body) => { if (queueMemo.promise === p) { queueMemo.done = true; queueMemo.at = Date.now(); } return body; },
       (err) => { if (queueMemo.promise === p) _resetQueueCache(); throw err; },
     );
@@ -3477,61 +3166,8 @@ function handlePing() {
   });
 }
 
-/* Experimental direct parse (no RedFox): Worker fetches YouTube InnerTube
-   player API, returns only format metadata (no stream URLs) for testing. */
-async function handleYtDirect(request, env) {
-  const reqUrl = new URL(request.url);
-  const ytUrl = reqUrl.searchParams.get('url') || '';
-  const m = ytUrl.match(/[?&]v=([A-Za-z0-9_-]{6,20})/) || ytUrl.match(/youtu\.be\/([A-Za-z0-9_-]{6,20})/);
-  if (!m) return json({ ok: false, error: '请先粘贴 YouTube 分享链接' }, 400);
-  const vid = m[1];
-  const xrl = await ytExtraTake(request, env, 'direct', vid);
-  if (!xrl.ok) {
-    const response = json({ ok: false, code: 'RATE_LIMITED', error: xrl.msg }, xrl.status);
-    if (xrl.retryAfter) response.headers.set('Retry-After', String(xrl.retryAfter));
-    return response;
-  }
-  const results = [];
-  // Method 1: InnerTube WEB client
-  try {
-    const resp = await fetch('https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36', 'Accept': 'application/json' },
-      body: JSON.stringify({ context: { client: { clientName: 'WEB', clientVersion: '2.20240111.09.00', hl: 'zh-CN' } }, videoId: vid, racyCheckOk: true, contentCheckOk: true }),
-    });
-    const d = await resp.json().catch(() => ({}));
-    const sd = d.streamingData || {};
-    const fmts = [...(sd.formats || []), ...(sd.adaptiveFormats || [])];
-    results.push({ method: 'innertube-web', http: resp.status, playability: (d.playabilityStatus || {}).status || '', reason: ((d.playabilityStatus || {}).reason || '').slice(0, 120), count: fmts.length, formats: fmts.map(f => ({ itag: f.itag, mime: (f.mimeType || '').split(';')[0], height: f.height || 0, quality: f.qualityLabel || '', hasUrl: !!f.url, hasCipher: !!f.signatureCipher })) });
-  } catch (e) {
-    results.push({ method: 'innertube-web', error: String(e).slice(0, 200) });
-  }
-  // Method 2: watch page HTML, extract ytInitialPlayerResponse
-  try {
-    const resp = await fetch('https://www.youtube.com/watch?v=' + vid, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36', 'Accept-Language': 'zh-CN,zh;q=0.9' },
-    });
-    const html = await resp.text();
-    const mm = html.match(/ytInitialPlayerResponse\s*=\s*(\{.+?\});\s*var meta/) || html.match(/ytInitialPlayerResponse\s*=\s*(\{.+?\});<\/script>/);
-    let count = 0, playability = '', fmts = [];
-    if (mm) {
-      try {
-        const d = JSON.parse(mm[1]);
-        playability = (d.playabilityStatus || {}).status || '';
-        const sd = d.streamingData || {};
-        fmts = [...(sd.formats || []), ...(sd.adaptiveFormats || [])];
-        count = fmts.length;
-      } catch (e) { playability = 'parse-error'; }
-    }
-    results.push({ method: 'watch-html', http: resp.status, htmlLen: html.length, hasPlayerResponse: !!mm, playability: playability, count: count, formats: fmts.map(f => ({ itag: f.itag, mime: (f.mimeType || '').split(';')[0], height: f.height || 0, quality: f.qualityLabel || '', hasUrl: !!f.url, hasCipher: !!f.signatureCipher })) });
-  } catch (e) {
-    results.push({ method: 'watch-html', error: String(e).slice(0, 200) });
-  }
-  return json({ ok: true, videoId: vid, results: results });
-}
-
 // ==== parse-log v3 BEGIN ====
-// 解析记录 + 拉黑 + 预览信息（各解析站共用同一份代码：allfeedback/shared/parse-log.js 是原件，改动后用 shared/pf-sync.mjs 同步）
+// 解析记录、拉黑与预览信息。内嵌版由 allfeedback/shared/embedded/sync.mjs 同步。
 // 存储：D1 数据库 parse_log（绑定名 PARSE_DB），表 parse_log / blocklist，建表语句见 allfeedback/shared/parse_log.sql。
 // - 每次解析记一行：时间、站点、链接（去掉令牌类参数）、成功与否、状态码、失败原因（里面的链接也去令牌）、IP、归属地（request.cf）、
 //   设备 ID、设备指纹、UA。失败行（ok=0）同时就是 allfeedback「解析失败」的数据来源，所以接了本模块的站不再需要 pf-recorder。
@@ -3557,7 +3193,6 @@ const PL_BLOCK_TTL_MS = 60000;
 const PL_BLOCK_RETRY_MS = 10000;
 const PL_BLOCK_TIMEOUT_MS = 1500;
 const PL_WRITE_TIMEOUT_MS = 10000;
-const PL_RETENTION_MS = 30 * 86400 * 1000;
 const PL_BLOCK_MSG = '访问受限';
 const PL_FP_RE = /^[0-9a-f]{32}$/;
 const PL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -3614,24 +3249,7 @@ function plIp(request) {
   return String(request.headers.get('cf-connecting-ip') || '').trim().toLowerCase().slice(0, 64);
 }
 // IPv6 按 /64 归一（同一用户的 IPv6 后半段经常变）；IPv4 原样
-function plIp64(ip) {
-  ip = String(ip || '').trim().toLowerCase();
-  if (!ip.includes(':')) return ip;
-  let s = ip.split('%')[0];
-  const v4 = s.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
-  if (v4 && /^::(ffff:)?[\d.]+$/.test(s)) return v4[1];
-  if (v4) s = s.slice(0, -v4[1].length) + '0:0';
-  const halves = s.split('::');
-  const head = halves[0] ? halves[0].split(':') : [];
-  let parts = head;
-  if (halves.length > 1) {
-    const tail = halves[1] ? halves[1].split(':') : [];
-    parts = head.concat(Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), tail);
-  }
-  parts = parts.slice(0, 4).map((x) => (parseInt(x || '0', 16) || 0).toString(16));
-  while (parts.length < 4) parts.push('0');
-  return parts.join(':') + '::/64';
-}
+function plIp64(ip) { return ipLimitKey(ip); }
 function plCleanOne(raw) {
   raw = String(raw || '').replace(/[),.;!?\]}>»」』】，。；：？！）、]+$/, '');
   let u;
@@ -3783,7 +3401,7 @@ function createParseLog(site, opts) {
   // 用法：return pl.wrap(request, env, ctx, () => handleParse(request, env, ctx));  handleParse 里过了人机验证和频控后调 plPass(request)，
   // 解析成功拿到结果后调 plMeta(request, { cover, title, media })
   async function wrap(request, env, ctx, run) {
-    if (plIsPreview(request, env)) return plPreviewResponse();
+    if ((opts.isPreview || plIsPreview)(request, env)) return plPreviewResponse();
     let input = '';
     try { input = await plInput(request); } catch {}
     const hit = await check(request, env, ctx);
@@ -3822,7 +3440,7 @@ function createParseLog(site, opts) {
           // 微博 code=200 但 msg='empty'（没有图片 / 视频）也算失败（v3 起并入原件，以前只在微博站的副本里）
           const empty = !!(body && body.code === 200 && body.msg === 'empty');
           const failed = empty || status >= 300 || !!(body && (body.ok === false || (typeof body.code === 'number' && body.code !== 0 && body.code !== 200)));
-          const msg = empty ? '没有解析到图片或视频' : failed ? plScrub((body && (body.error || body.msg || body.message)) || ('HTTP ' + status)) : '';
+          const msg = empty ? '没有解析到图片或视频' : failed ? plScrub(opts.trace?.get(request) || (body && (body.error || body.msg || body.message)) || ('HTTP ' + status)) : '';
           const meta = failed ? null : PL_META.get(request) || null;
           await write(env, ctx, { ...row, ok: !failed, status, reason: msg, meta });
         })().catch(() => {});
@@ -3835,7 +3453,7 @@ function createParseLog(site, opts) {
 }
 // ==== parse-log v3 END ====
 // 只记有效链接：和 handleParse 开头的本地校验同一套判断（空 / 不是本站链接 → 站点自己 400，不记）
-const pl = createParseLog('youtube', { valid: (t) => { const l = (String(t).match(/https?:\/\/[^\s"'<>]+/) || [])[0] || ''; return !!String(t).trim() && (!l || isYouTubeUrl(l)); } });
+const pl = createParseLog('youtube', { valid: text => isYouTubeUrl(extractYoutubeUrl(text)) });
 
 /* ================= 路由 ================= */
 function routeHumanGated(pathname, request, env, ctx) {
@@ -3846,7 +3464,6 @@ function routeHumanGated(pathname, request, env, ctx) {
   // 下载类接口也查黑名单（只查不记）
   if (pathname === '/api/ytdl') return pl.guard(request, env, ctx, () => handleYtDl(request, env));
   if (pathname === '/api/yt1080-start') return pl.guard(request, env, ctx, () => handleYt1080Start(request, env));
-  if (pathname === '/api/yt-direct') return pl.guard(request, env, ctx, () => handleYtDirect(request, env));
   return pl.guard(request, env, ctx, () => handleYtHd(request, env)); // /api/yt-hd
 }
 
@@ -3932,24 +3549,7 @@ function createLiveChat(site, opts = {}) {
     return (ownOrigin + '/').slice(0, 300);
   }
 
-  function lcIpKey(ip) {
-    ip = String(ip || '').trim().toLowerCase();
-    if (!ip.includes(':')) return ip;
-    let s = ip.split('%')[0];
-    const v4 = s.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
-    if (v4 && /^::(ffff:)?[\d.]+$/.test(s)) return v4[1];
-    if (v4) s = s.slice(0, -v4[1].length) + '0:0';
-    const halves = s.split('::');
-    const head = halves[0] ? halves[0].split(':') : [];
-    let parts = head;
-    if (halves.length > 1) {
-      const tail = halves[1] ? halves[1].split(':') : [];
-      parts = head.concat(Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), tail);
-    }
-    parts = parts.slice(0, 4).map((x) => (parseInt(x || '0', 16) || 0).toString(16));
-    while (parts.length < 4) parts.push('0');
-    return parts.join(':') + '::/64';
-  }
+  function lcIpKey(ip) { return ipLimitKey(ip); }
 
   function lcSafeEqual(a, b) {
     a = String(a || '');
@@ -4028,30 +3628,46 @@ function createLiveChat(site, opts = {}) {
 
   async function authSession(db, sid, token) {
     if (!SID_RE.test(sid) || !TOKEN_RE.test(token)) return { ok: false, exists: false, row: null };
-    const row = await db.prepare('SELECT id, token_hash, status, unread_user FROM chat_sessions WHERE id = ?').bind(sid).first();
+    const row = await db.prepare('SELECT id, token_hash, status, unread_user FROM chat_sessions WHERE id = ? AND site = ?').bind(sid, SAFE_SITE).first();
     if (!row) return { ok: true, exists: false, row: null };
     const hash = await lcSha256(token);
     if (!lcSafeEqual(hash, row.token_hash)) return { ok: false, exists: true, row: null };
     return { ok: true, exists: true, row };
   }
 
-  async function isBlocked(db, rawIp, deviceId, fp) {
-    const conds = [], args = [];
+  // Cache only completed lookups, scoped to the binding. Never share request
+  // promises between Workers events or cache a failed database read.
+  const blockCaches = new WeakMap();
+  async function isBlocked(db, rawIp, deviceId, fp, sending = false) {
     const ip = String(rawIp || '').trim().toLowerCase();
-    const ip64 = lcIpKey(ip);
-    if (ip) { conds.push("(type = 'ip' AND value = ?)"); args.push(ip); }
-    if (ip64 && ip64 !== ip) { conds.push("(type = 'ip' AND value = ?)"); args.push(ip64); }
     const dev = String(deviceId || '').trim().toLowerCase();
-    if (dev) { conds.push("(type = 'device' AND value = ?)"); args.push(dev); }
     const f = String(fp || '').trim().toLowerCase();
-    if (/^[0-9a-f]{32}$/.test(f)) { conds.push("(type = 'fp' AND value = ?)"); args.push(f); }
-    if (!conds.length) return false;
-    try {
-      const r = await db.prepare('SELECT 1 AS hit FROM blocklist WHERE ' + conds.join(' OR ') + ' LIMIT 1').bind(...args).first();
-      return !!(r && r.hit);
-    } catch {
-      return false;
+    if (!sending && opts.isBlocked) return opts.isBlocked({PARSE_DB:db}, ip, dev, f);
+    const conditions = [], values = [];
+    for (const value of new Set([ip, lcIpKey(ip)])) {
+      if (value) { conditions.push("(type = 'ip' AND value = ?)"); values.push(value); }
     }
+    if (dev) { conditions.push("(type = 'device' AND value = ?)"); values.push(dev); }
+    if (/^[0-9a-f]{32}$/.test(f)) { conditions.push("(type = 'fp' AND value = ?)"); values.push(f); }
+    if (!conditions.length) return false;
+    let cache = blockCaches.get(db);
+    if (!cache) blockCaches.set(db, cache = new Map());
+    const key = JSON.stringify([ip,dev,f]);
+    const hit = cache.get(key);
+    if (!sending && hit && hit.until > now()) return hit.blocked;
+    let timer;
+    try {
+      const query = db.prepare('SELECT 1 AS hit FROM blocklist WHERE ' + conditions.join(' OR ') + ' LIMIT 1').bind(...values).first();
+      const row = await Promise.race([query, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('blocklist timeout')), 1500);
+      })]);
+      const blocked = !!row?.hit;
+      if (cache.size >= 1024) cache.delete(cache.keys().next().value);
+      cache.set(key, {blocked,until:now()+60000});
+      return blocked;
+    } catch {
+      return hit?.blocked || false;
+    } finally { clearTimeout(timer); }
   }
 
   function lcTurnstileRequired(env) {
@@ -4093,7 +3709,7 @@ function createLiveChat(site, opts = {}) {
       const ip = request.headers.get('cf-connecting-ip') || '';
       if (ip) fd.set('remoteip', ip);
       const r = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-        method: 'POST',
+        method: 'POST', redirect: 'manual',
         body: fd,
         signal: AbortSignal.timeout(10000),
       });
@@ -4101,7 +3717,7 @@ function createLiveChat(site, opts = {}) {
       const j = await r.json().catch(() => null);
       if (!j || j.success !== true) return { ok: false, status: 403, code: 'HUMAN_FAILED', error: '人机验证未通过，请重新验证后再发送' };
       const reqHost = new URL(request.url).hostname.toLowerCase();
-      if (j.hostname && String(j.hostname).toLowerCase() !== reqHost) {
+      if (String(j.hostname || '').toLowerCase() !== reqHost) {
         return { ok: false, status: 403, code: 'HUMAN_FAILED', error: '人机验证域名不匹配，请刷新页面重试' };
       }
       return { ok: true };
@@ -4170,7 +3786,7 @@ function createLiveChat(site, opts = {}) {
     const sp = new URL(request.url).searchParams;
     const sid = sp.get('sessionId') || '';
     const token = lcTokenFor(request, sid);
-    const adminPresence = await getAdminPresence(db);
+    const presence = getAdminPresence(db);
     const humanRequired = lcTurnstileRequired(env);
     let unreadUser = 0, sessionStatus = '', exists = false, humanVerified = !humanRequired;
     if (sid && token) {
@@ -4184,7 +3800,7 @@ function createLiveChat(site, opts = {}) {
         }
       }
     }
-    return lcJson({ ok: true, ...adminPresence, unreadUser, sessionStatus, exists, humanRequired, humanVerified });
+    return lcJson({ ok: true, ...await presence, unreadUser, sessionStatus, exists, humanRequired, humanVerified });
   }
 
   async function handleMessages(request, env) {
@@ -4197,8 +3813,7 @@ function createLiveChat(site, opts = {}) {
     const sid = sp.get('sessionId') || '';
     const token = lcTokenFor(request, sid);
     const afterId = Math.max(0, parseInt(sp.get('afterId') || '0', 10) || 0);
-    const adminPresence = await getAdminPresence(db);
-    const auth = await authSession(db, sid, token);
+    const [adminPresence, auth] = await Promise.all([getAdminPresence(db), authSession(db, sid, token)]);
     if (!auth.ok) return lcJson({ ok: false, error: '会话校验失败' }, 403);
     if (!auth.exists) return lcJson({ ok: true, exists: false, ...adminPresence, status: '', messages: [] });
     const rows = await db.prepare(
@@ -4215,7 +3830,11 @@ function createLiveChat(site, opts = {}) {
       createdAt: Number(m.created_at) || 0,
     }));
     if (Number(auth.row.unread_user) > 0) {
-      try { await db.prepare('UPDATE chat_sessions SET unread_user = 0 WHERE id = ?').bind(sid).run(); } catch {}
+      try {
+        await db.prepare(`UPDATE chat_sessions SET unread_user=MIN(unread_user,
+          (SELECT count(*) FROM chat_messages WHERE session_id=? AND sender='admin' AND id>?))
+          WHERE id=? AND site=?`).bind(sid, list.at(-1)?.id ?? afterId, sid, SAFE_SITE).run();
+      } catch {}
     }
     return lcJson(
       { ok: true, exists: true, status: auth.row.status || 'open', ...adminPresence, messages: list },
@@ -4285,11 +3904,16 @@ function createLiveChat(site, opts = {}) {
 
     const clientIp = request.headers.get('cf-connecting-ip') || '';
     const fp = request.headers.get('X-Device-Fp') || '';
-    if (await isBlocked(db, clientIp, deviceId, fp)) return lcJson({ ok: false, error: '访问受限' }, 403);
+    const [blocked, session, pass] = await Promise.all([
+      isBlocked(db, clientIp, deviceId, fp, true),
+      sid ? authSession(db, sid, token) : null,
+      sid && lcTurnstileRequired(env) ? hasHumanPass(db, sid, clientIp) : false,
+    ]);
+    if (blocked) return lcJson({ ok: false, error: '访问受限' }, 403);
 
     let activeSid = '';
     if (sid && token) {
-      const auth = await authSession(db, sid, token);
+      const auth = session;
       if (!auth.ok) return lcJson({ ok: false, error: '会话校验失败，请刷新页面重试' }, 403);
       if (auth.exists) activeSid = sid;
     }
@@ -4297,7 +3921,7 @@ function createLiveChat(site, opts = {}) {
     // 发信息前人机验证：新会话必验；已有会话若 15 分钟内同 IP 已通过则免重复点，否则必须重新验证
     let verifiedNow = false;
     if (lcTurnstileRequired(env)) {
-      const hasPass = activeSid ? await hasHumanPass(db, activeSid, clientIp) : false;
+      const hasPass = activeSid && pass;
       if (!hasPass) {
         const vr = await verifyTurnstile(tsToken, env, request);
         if (!vr.ok) return lcJson({ ok: false, code: vr.code, error: vr.error }, vr.status);
@@ -4354,14 +3978,20 @@ function createLiveChat(site, opts = {}) {
 
     let msgId = 0;
     try {
-      const ins = await db.prepare(
+      const insert = db.prepare(
         "INSERT INTO chat_messages (session_id, sender, body, att_key, att_type, att_name, att_size, created_at) VALUES (?, 'user', ?, ?, ?, ?, ?, ?) RETURNING id"
-      ).bind(activeSid, body, attKey, attType, attName, attSize, t).first();
-      msgId = Number(ins && ins.id) || 0;
+      ).bind(activeSid, body, attKey, attType, attName, attSize, t);
       const preview = lcCleanPreview(body || (attKey ? (attType.startsWith('video/') ? '[视频]' : '[图片]') : ''));
-      await db.prepare(
-        "UPDATE chat_sessions SET status = 'open', unread_admin = unread_admin + 1, last_msg = ?, last_sender = 'user', last_msg_at = ?, updated_at = ? WHERE id = ?"
-      ).bind(preview, t, t, activeSid).run();
+      const update = db.prepare(
+        "UPDATE chat_sessions SET status = 'open', unread_admin = unread_admin + 1, last_msg = ?, last_sender = 'user', last_msg_at = ?, updated_at = ? WHERE id = ? AND site = ?"
+      ).bind(preview, t, t, activeSid, SAFE_SITE);
+      if (typeof db.batch === 'function') {
+        const [saved] = await db.batch([insert, update]);
+        msgId = Number(saved.results[0].id);
+      } else {
+        msgId = Number((await insert.first()).id);
+        await update.run();
+      }
     } catch {
       if (attKey) { try { await env.FEEDBACK_BUCKET.delete(attKey); } catch {} }
       return lcJson({ ok: false, error: '消息保存失败，请稍后重试' }, 500);
@@ -4453,7 +4083,7 @@ function createLiveChat(site, opts = {}) {
   return { handle };
 }
 // ==== live-chat v1 END ====
-const liveChat = createLiveChat('youtube');
+const liveChat = createLiveChat('youtube', {isBlocked:pl.isBlocked});
 
 const app = {
   async fetch(request, env, ctx) {
@@ -4488,14 +4118,14 @@ const app = {
     // Turnstile 公开 site key 下发
     if (url.pathname === '/api/turnstile-key')
       // required：服务器是否要求人机验证（只是布尔值，不含任何密钥）。前端据此区分「没配置」和「配了但 site key 缺失」
-      return json({ ok: true, siteKey: (env.TURNSTILE_SITE_KEY || '').trim(), required: !!(env.TURNSTILE_SECRET_KEY || '').trim(), attach: !!env.FEEDBACK_BUCKET });
+      return json({ ok: true, siteKey: (env.TURNSTILE_SITE_KEY || '').trim(), required: !!(env.TURNSTILE_SECRET_KEY || '').trim() });
 
     // 本站解析次数
     if (url.pathname === '/api/stats') {
       if (!env.FEEDBACK_KV) return json({ ok: true, bound: false, parseCount: null, error: '未绑定 KV' });
       let n = null;
       try {
-        n = Number((await env.FEEDBACK_KV.get('stats_parse_youtube')) || 0);
+        n = await siteTotal(env, 'stats_parse_youtube');
       } catch {}
       return json({ ok: true, bound: true, parseCount: n });
     }
@@ -4517,7 +4147,7 @@ const app = {
   },
 };
 
-// 所有 /api/* 响应统一走 CORS 白名单（不再是 Access-Control-Allow-Origin: *）
+// /api/* 使用 CORS 白名单，ping 和 server-status 只允许同源访问。
 export default {
   async fetch(request, env, ctx) {
     return applyCors(request, env, await app.fetch(request, env, ctx));
@@ -4549,11 +4179,13 @@ function protectionResponse(error, cooldownUntil = 0) {
     headers: { 'Retry-After': String(retry), 'Cache-Control': 'no-store' } });
 }
 
-function trustedNetwork(request) {
-  const ip = request.headers.get('cf-connecting-ip') || '';
+// One canonical IPv4 or IPv6 /64 key for admission, daily limits and the ledger.
+function networkKey(ip) {
   if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip) && ip.split('.').every(x => String(+x) === x && +x < 256)) return ip;
-  if (!ip.includes(':') || !/^[a-f\d:.]+$/i.test(ip)) throw protection();
-  const canonical = new URL('http://[' + ip + ']').hostname.slice(1,-1);
+  if (!ip.includes(':') || !/^[a-f\d:.]{2,45}$/i.test(ip)) return '';
+  let canonical;
+  try { canonical = new URL('http://[' + ip + ']').hostname.slice(1,-1); }
+  catch { return ''; }
   const [left,right] = canonical.split('::');
   const head = left ? left.split(':') : [], tail = right ? right.split(':') : [];
   const words = [...head, ...Array(8-head.length-tail.length).fill('0'), ...tail];
@@ -4562,6 +4194,12 @@ function trustedNetwork(request) {
     return [a >> 8,a & 255,b >> 8,b & 255].join('.');
   }
   return words.slice(0,4).join(':') + '::/64';
+}
+
+function trustedNetwork(request) {
+  const ip = networkKey(request.headers.get('cf-connecting-ip') || '');
+  if (!ip) throw protection();
+  return ip;
 }
 
 async function budgetDeadline(operation) {
@@ -4649,33 +4287,6 @@ function mediaSample(env, ctx, site, route, success, started, micros = null) {
   } catch { /* No retries or changes to quota on metric failure. */ }
 }
 
-async function mediaRanking(env,site,routes) {
-  const original = routes.slice();
-  let timer;
-  try {
-    const query=env.PARSE_DB.prepare('SELECT route,sum(n) n,sum(ok) ok,sum(ms) ms,sum(priced) priced,sum(micros) micros FROM media_window '+
-      'WHERE slot BETWEEN ? AND ? AND site=? GROUP BY route');
-    const slot=Math.floor(Date.now()/300000);
-    const rows=await Promise.race([query.bind(slot-11,slot,site).all(),new Promise(resolve=>{
-      timer=setTimeout(()=>resolve(null),350);
-    })]);
-    const scores=new Map();
-    const usage=new Map((rows?.results||[]).map(r=>[r.route,r]));
-    const chargeRoute={xhs_media:'rf_media',xhs_detail:'rf_detail'};
-    for(const r of rows?.results || []) {
-      if(r.n<5 || !routes.includes(r.route)) continue;
-      // Give new routes a neutral prior. A reduced priority never removes a fallback.
-      const c=usage.get(chargeRoute[r.route]) || r;
-      const cost=c.priced===c.n ? Math.min(0.12, c.micros/1e6/c.n*0.015) : 0;
-      scores.set(r.route,(r.ok+2)/(r.n+4)-Math.min(.2,r.ms/r.n/60000)-cost);
-    }
-    const score = k=>scores.get(k) ?? .5;
-    const best=original.slice().sort((a,b)=>score(b)-score(a));
-    return score(best[0])-score(original[0])>.12 ? best : original;
-  } catch {return original;}
-  finally {clearTimeout(timer);}
-}
-
 // Only call on a verification rejection BEFORE mediaTask. Never infer this
 // from the HTTP status of an admission, storage or upstream failure.
 function mediaUnconsumed(request, response) {
@@ -4693,7 +4304,7 @@ async function mediaTask(request,env,ctx,site,input) {
   const raw=request.headers.get('X-Jx-Renew');
   const renew=raw!==null;
   const ip=request.headers.get('CF-Connecting-IP');
-  const enabled=db?.prepare && ip && request.headers.get('X-Jx-Task')==='1';
+  const enabled=db?.prepare && networkKey(ip || '') && request.headers.get('X-Jx-Task')==='1';
   const bad=()=>Response.json({ok:false,code:-1,msg:'刷新凭据已失效，请重新解析',error:'刷新凭据已失效，请重新解析'},
     {status:409,headers:{'Cache-Control':'no-store'}});
   const day=Math.floor((start+28800000)/86400000);
@@ -4705,7 +4316,7 @@ async function mediaTask(request,env,ctx,site,input) {
   if(renew) {
     if(!enabled || !/^[a-f0-9-]{36}$/.test(raw))return {error:bad()};
     try {
-      const used=await db.prepare('DELETE FROM media_guard WHERE k=? AND exp>? RETURNING k').bind(await digest(raw),Date.now()).first();
+      const used=await budgetDeadline(db.prepare('DELETE FROM media_guard WHERE k=? AND exp>? RETURNING k').bind(await digest(raw),Date.now()).first());
       if(!used?.k) return {error:bad()};
     } catch {return {error:bad()};}
   }
@@ -4720,7 +4331,7 @@ async function mediaTask(request,env,ctx,site,input) {
       const id=crypto.randomUUID();
       const expiration=Math.min(Date.now()+60*60000,(day+1)*86400000-28800000);
       const key=await digest(id);
-      const ticket=await db.prepare('INSERT INTO media_guard(k,exp) VALUES(?,?) RETURNING k').bind(key,expiration).first();
+      const ticket=await budgetDeadline(db.prepare('INSERT INTO media_guard(k,exp) VALUES(?,?) RETURNING k').bind(key,expiration).first());
       const now=Date.now();
       if(ticket?.k===key && now<expiration) {
         response.headers.set('X-Jx-Server-Time',String(now));
@@ -4757,27 +4368,27 @@ function mediaDeadline(ms) {
 }
 // END shared media reliability
 
-// Supplementary cost controls for sites without a daily upstream ledger.
+// Auxiliary route cooldown and telemetry run before/after every RedFox call.
 // No URLs, tokens, network addresses or account keys are stored in D1.
-function mediaDispatch(request, env, site, provider, ctx) {
+function mediaDispatch(request, env, site, ctx) {
   const db = env.PARSE_DB;
-  const secret = env.REDFOX_NETWORK_SECRET || env.RAPIDAPI_KEY || env.REDFOX_API_KEY;
+  const secret = env.REDFOX_NETWORK_SECRET || env.REDFOX_API_KEY;
   async function count(kind) {
     try {
       const task = db.prepare('INSERT INTO media_quality(day,site,kind,n,ms) VALUES(?,?,?,1,0) ' +
         'ON CONFLICT(day,site,kind) DO UPDATE SET n=n+1')
         .bind(Math.floor((Date.now()+28800000)/86400000),site,kind).run().catch(() => {});
       if (ctx?.waitUntil) ctx.waitUntil(task);
-      else await task;
+      else await budgetDeadline(task);
     } catch { /* An observability failure must not replay an upstream call. */ }
   }
   async function lease(route, candidate) {
     const now = Date.now();
     let key = '';
-    if (secret && provider !== 'tikwm') {
+    if (secret && env.REDFOX_SHARED_BUDGET !== '1') {
       const enc = new TextEncoder();
       const hmac = await crypto.subtle.importKey('raw',enc.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
-      const input = ['media-v1',provider,route,request.headers.get('cf-connecting-ip'),candidate,request.headers.get('X-Jx-Renew') || ''];
+      const input = ['media-v1','redfox',route,request.headers.get('cf-connecting-ip'),candidate,request.headers.get('X-Jx-Renew') || ''];
       const digest = await crypto.subtle.sign('HMAC',hmac,enc.encode(JSON.stringify(input)));
       key = 'op:' + btoa(String.fromCharCode(...new Uint8Array(digest)));
       const row = await db.prepare('INSERT INTO media_guard(k,exp) SELECT ?,? WHERE NOT EXISTS ' +
@@ -4789,79 +4400,85 @@ function mediaDispatch(request, env, site, provider, ctx) {
     if (cool) return { protectedStatus:429, retryAt:cool.exp, reason:'backoff' };
     if (key) return { protectedStatus:409, retryAt:now+30000, reason:'duplicate' };
   }
-  return async function dispatch(url, init = {}, inspect) {
-    if (site==='balance' || !db?.prepare) {
-      const response = await fetch(url,init);
-      if (inspect) await inspect(response,await response.clone().json().catch(()=>null));
-      return response;
-    }
-    const path = new URL(url).pathname;
-    const route = 'cool:' + site + ':' + provider + ':' + path;
-    let body = init.body || new URL(url).search;
-    // Ignore only our own site tag, preserving signatures and distinct fallback inputs.
-    if (provider === 'redfox' && typeof init.body === 'string') {
-      try { const item = JSON.parse(body); delete item.source; body = JSON.stringify(item); } catch {}
-    }
-    let blocked;
-    try { blocked = await lease(route,body); }
-    catch {
-      // Older schema or unavailable extra table. Existing admission, reservation,
-      // mandatory ledger and rate-limit checks are never bypassed here.
-      await count('guard_error');
-    }
-    if (blocked) {
-      await count(blocked.reason);
-      const duplicate = blocked.protectedStatus === 409;
-      throw Object.assign(new Error(duplicate ? '这次解析已受理，请勿重复提交' : '上游暂时限流，请稍后重试'),
-        blocked,{ retry:Math.max(1,Math.ceil((blocked.retryAt-Date.now())/1000)) });
-    }
-    init.signal?.throwIfAborted?.();
-    const began=Date.now();
-    let response, cost=null, ok=false;
-    const metric = provider==='redfox' ? (path.endsWith('/queryWorkDetail')?'rf_detail':'rf_media') : provider;
-    try {
-      [response] = await Promise.all([fetch(url,init),count(provider)]);
-    } catch(e) {
-      mediaSample(env,ctx,site,metric,false,began);
-      throw e;
-    }
-    let pause = [401,402,429].includes(response.status);
-    try {
-      if (provider === 'redfox') {
-        const text=await response.clone().text().catch(()=>null);
-        let payload;
-        try {payload=JSON.parse(text);} catch {}
-        const field=env.REDFOX_RECEIPT_FIELD;
-        if(typeof field==='string' && field && text && payload) {
-          try { cost=readCharge(text,payload,field,1000000); } catch {}
-        }
-        if (inspect) await inspect(response,payload);
-        const code=Number(payload?.code ?? 0);
-        pause ||= [401,402,429,4001,3106,3107].includes(code);
-        ok=response.ok && !!payload && [0,2000].includes(code);
-      } else {
-        if (inspect) await inspect(response);
-        ok=response.ok;
+  return async function prepareDispatch(url, init) {
+    const endpoint = new URL(url);
+    const path = endpoint.pathname;
+    const route = 'cool:' + site + ':redfox:' + path;
+    const guarded = db?.prepare && path !== '/story/web/points/api-key/balance';
+    if (guarded) {
+      let body = init.body || endpoint.search;
+      // Ignore deployment metadata, never signatures or distinct fallback inputs.
+      if (typeof body === 'string') {
+        try { const item = JSON.parse(body); delete item.source; body = JSON.stringify(item); } catch {}
       }
-      return response;
-    } catch (e) {
-      pause ||= ['auth','balance','rate_limit'].includes(e.reason);
-      throw e;
-    } finally {
-      mediaSample(env,ctx,site,metric,ok,began,cost);
-      if (pause) {
-        const seconds = Math.min(300,Math.max(60,Number(response.headers.get('retry-after')) || 0));
+      let blocked;
+      try { blocked = await budgetDeadline(lease(route, body)); }
+      catch { await count('guard_error'); } // Auxiliary table may predate deployment.
+      if (blocked) {
+        await count(blocked.reason);
+        const duplicate = blocked.protectedStatus === 409;
+        throw Object.assign(new Error(duplicate ? '这次解析已受理，请勿重复提交' : '上游暂时限流，请稍后重试'),
+          blocked, { retry: remainingSeconds(blocked.retryAt) });
+      }
+    }
+    // Every rejection above occurs before reserving a paid permit. After
+    // reservation, transport/stream failures are ambiguous and never refunded.
+    return async function send(inspect, onUncertain) {
+      const began = Date.now();
+      const metric = path.endsWith('/queryWorkDetail') ? 'rf_detail' : 'rf_media';
+      let response, body, receivedAt, payload, cost = null, ok = false, pause = false;
+      try {
         try {
-          await db.prepare('INSERT INTO media_guard(k,exp) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET exp=max(exp,excluded.exp)')
-            .bind(route,Date.now()+seconds*1000).run();
-        } catch { await count('guard_error'); }
+          response = await fetch(url, init);
+          receivedAt = Date.now();
+          pause = [401,402,403,429].includes(response.status);
+          body = await response.text();
+        } catch {
+          if (onUncertain) await onUncertain();
+          throw protection(502);
+        }
+        try { payload = JSON.parse(body); } catch { /* Preserve the wire text for receipt auditing. */ }
+        const field = env.REDFOX_RECEIPT_FIELD;
+        if (typeof field === 'string' && field && payload) {
+          try { cost = readCharge(body, payload, field, 1000000); } catch {}
+        }
+        const code = Number(payload?.code ?? 0);
+        pause ||= [401,402,403,429,4001,3106,3107].includes(code);
+        await inspect(response.status, payload, receivedAt, body);
+        ok = response.ok && !!payload && [0,200,2000].includes(code);
+        // Internal callers use only these response fields. Share the decoded
+        // value with them instead of teeing the upstream stream or parsing twice.
+        return {
+          ok: response.ok, status: response.status, headers: response.headers,
+          text: async () => body,
+          json: async () => {
+            if (payload === undefined) throw new SyntaxError('Invalid RedFox JSON');
+            return payload;
+          },
+        };
+      } catch (error) {
+        pause ||= ['auth','balance','rate_limit'].includes(error.reason);
+        throw error;
+      } finally {
+        if (guarded) {
+          mediaSample(env, ctx, site, metric, ok, began, cost);
+          const counted = count('redfox');
+          if (pause) {
+            const seconds = Math.min(300, Math.max(60, Number(response?.headers.get('retry-after')) || 0));
+            try {
+              await budgetDeadline(db.prepare('INSERT INTO media_guard(k,exp) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET exp=max(exp,excluded.exp)')
+                .bind(route, Date.now() + seconds * 1000).run());
+            } catch { await count('guard_error'); }
+          }
+          await counted;
+        }
       }
-    }
+    };
   };
 }
 
 function redfoxClient(request, env, site, input, ctx, clock = mediaDeadline(32000)) {
-  const dispatch = mediaDispatch(request, env, site === 'xhs' ? 'xiaohongshu' : site, 'redfox', ctx);
+  const prepareDispatch = mediaDispatch(request, env, site, ctx);
   const owner = crypto.randomUUID();
   const seen = new Set();
   let ordinal = 0;
@@ -4877,6 +4494,7 @@ function redfoxClient(request, env, site, input, ctx, clock = mediaDeadline(3200
   };
 
   function checkUpstream(http, payload, receivedAt) {
+    if (http >= 300 && http < 400) throw protection(502);
     const code = /^\d{1,6}$/.test(String(payload?.code)) ? Number(payload.code) : null;
     const message = String(payload?.msg || payload?.message || '');
     let reason;
@@ -4891,24 +4509,22 @@ function redfoxClient(request, env, site, input, ctx, clock = mediaDeadline(3200
   }
 
   async function attemptFetch(url, init = {}) {
-    const path = new URL(url).pathname;
-    if (new URL(url).origin !== 'https://redfox.hk') throw protection();
-    if (init.signal?.aborted) throw Object.assign(protection(502), { message: '上游解析请求已超时，请重试' });
-    // Shared spending limits are opt-in. Existing bindings alone must never
-    // block a site when the ledger is closed or lacks a daily allocation.
-    if (env.REDFOX_SHARED_BUDGET !== '1') {
-      const candidate = path + '\n' + (init.body || '');
-      if (seen.has(candidate)) throw new Error('重复候选链接');
-      seen.add(candidate);
-      try {
-        return await dispatch(url, { ...init, signal:clock.signal(init.signal), redirect: 'manual' }, async (response,payload) => {
-          const receivedAt = Date.now();
-          checkUpstream(response.status, payload, receivedAt);
-        });
-      } catch (error) {
-        if (error.protectedStatus) throw error;
-        throw Object.assign(protection(502), { message: '上游解析服务暂不可用，请稍后重试' });
-      }
+    const endpoint = new URL(url);
+    if (endpoint.origin !== 'https://redfox.hk' || endpoint.username || endpoint.password) throw protection();
+    const path = endpoint.pathname;
+    const candidate = path + '\n' + (init.body || '');
+    if (seen.has(candidate)) throw new Error('重复候选链接');
+    seen.add(candidate);
+    let send;
+    try {
+      init = { ...init, signal: clock.signal(init.signal), redirect: 'manual' };
+      init.signal.throwIfAborted?.();
+      send = await prepareDispatch(url, init);
+      if (init.signal.aborted) throw protection(502);
+      if (env.REDFOX_SHARED_BUDGET !== '1') return await send(checkUpstream);
+    } catch (error) {
+      if (error.protectedStatus) throw error;
+      throw Object.assign(protection(502), { message: '上游解析服务暂不可用，请稍后重试' });
     }
     let day, requestId, attempt, receipt;
     const db = env.REDFOX_BUDGET_DB;
@@ -4926,9 +4542,7 @@ function redfoxClient(request, env, site, input, ctx, clock = mediaDeadline(3200
       const identity = request.headers.get('Idempotency-Key') ||
         'legacy:' + new Date(Date.now()+28800000).toISOString().slice(0,10) + ':' + input;
       requestId = await digest(JSON.stringify([site,network,identity]));
-      const candidate = await digest(path + '\n' + (init.body || ''));
-      if (seen.has(candidate)) throw new Error('重复候选链接');
-      seen.add(candidate);
+      const candidateHash = await digest(candidate);
       const now = Date.now(), local = now + 28800000;
       day = new Date(local).toISOString().slice(0,10);
       const resetAt = now + 86400000 - (local % 86400000);
@@ -4947,7 +4561,7 @@ function redfoxClient(request, env, site, input, ctx, clock = mediaDeadline(3200
         ON CONFLICT DO NOTHING RETURNING ordinal,
           (SELECT receipt_field FROM rf_price WHERE path=rf_attempt.path) AS field,
           (SELECT receipt_scale FROM rf_price WHERE path=rf_attempt.path) AS scale
-      `).bind(requestId,owner,ordinal,candidate,day,network,site,path,day,network,ordinal,requestId,owner).first());
+      `).bind(requestId,owner,ordinal,candidateHash,day,network,site,path,day,network,ordinal,requestId,owner).first());
       if (!row) {
         const previous = await budgetDeadline(db.prepare('SELECT owner FROM rf_attempt WHERE request_id=? AND ordinal=0').bind(requestId).first());
         if (previous && previous.owner !== owner) throw protection(409);
@@ -4974,27 +4588,15 @@ function redfoxClient(request, env, site, input, ctx, clock = mediaDeadline(3200
         throw expired ? protection(429, resetAt) : protection(502);
       }
     } catch (error) {
-      if (error.protectedStatus || error.message === '重复候选链接') throw error;
+      if (error.protectedStatus) throw error;
       throw protection();
     }
-    // Ambiguous sends are never refunded or dispatched again by this owner.
-    try {
-      let response, body, receivedAt;
-      const required = receipt.field != null;
+    const required = receipt.field != null;
+    async function settle(http, payload, receivedAt, body) {
+      let actual = null;
       try {
-        response = await fetch(url, { ...init, redirect:'manual' });
-        receivedAt = Date.now();
-        body = await response.clone().text();
-      } catch {
-        if (required) await stopOnUncertainty(db);
-        throw protection(502);
-      }
-      const http = response.status;
-      let payload, actual = null;
-      try {
-        payload = JSON.parse(body);
         if (required) actual = readCharge(body, payload, receipt.field, receipt.scale);
-      } catch { /* A required receipt remains unknown, including HTML and truncated JSON. */ }
+      } catch { /* A malformed or ambiguous receipt remains unknown. */ }
       try {
         const confirmation = db.prepare(
           'UPDATE rf_attempt SET upstream_http=?, actual=? WHERE request_id=? AND ordinal=? AND owner=? ' +
@@ -5014,8 +4616,8 @@ function redfoxClient(request, env, site, input, ctx, clock = mediaDeadline(3200
         throw protection();
       }
       checkUpstream(http, payload, receivedAt);
-      return response;
-    } catch (e) { throw e.protectedStatus ? e : protection(502); }
+    }
+    return send(settle, required ? () => stopOnUncertainty(db) : null);
   }
 }
 
@@ -5042,8 +4644,10 @@ async function releaseSuccess(db,key) {
   } catch { /* Keep the slot on uncertain completion. */ }
 }
 
-async function withSuccessSlot(db,key,limit,parse,cooldownUntil = 0) {
-  const denied = await holdSuccess(db,key,limit);
+async function withSuccessSlot(db,key,limit,parse,cooldownUntil = 0,renew = false) {
+  // A single-use renewal already consumed its slot. Only mediaTask may set
+  // renew after checking the request binding and deleting its unexpired token.
+  const denied = renew ? null : await holdSuccess(db,key,limit);
   if (denied) return denied;
   let failure;
   let uncertain = false;
@@ -5055,7 +4659,7 @@ async function withSuccessSlot(db,key,limit,parse,cooldownUntil = 0) {
     if (!error.protectedStatus) throw error;
     failure = error;
   } finally {
-    if (!uncertain) await releaseSuccess(db,key);
+    if (!renew && !uncertain) await releaseSuccess(db,key);
   }
   // The release itself can take time. Only form Retry-After once it has settled.
   return protectionResponse(failure, cooldownUntil);

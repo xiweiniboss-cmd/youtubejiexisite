@@ -143,8 +143,8 @@ function playerOk() {
     videoDetails: { title: 'public' },
     streamingData: {
       adaptiveFormats: [
-        { url: 'https://example.com/v', mimeType: 'video/mp4; codecs="avc1.4d401f"', height: 1080, width: 1920, contentLength: '10', bitrate: 100, itag: 137 },
-        { url: 'https://example.com/a', mimeType: 'audio/mp4; codecs="mp4a.40.2"', contentLength: '5', bitrate: 50, itag: 140 },
+        { url: 'https://rr1.googlevideo.com/v', mimeType: 'video/mp4; codecs="avc1.4d401f"', height: 1080, width: 1920, contentLength: '10', bitrate: 100, itag: 137 },
+        { url: 'https://rr1.googlevideo.com/a', mimeType: 'audio/mp4; codecs="mp4a.40.2"', contentLength: '5', bitrate: 50, itag: 140 },
       ],
     },
   };
@@ -332,7 +332,7 @@ function playerAt(height, { progressive = false } = {}) {
       videoDetails: { title: 'progressive' },
       streamingData: {
         formats: [
-          { url: 'https://example.com/p' + height, mimeType: 'video/mp4; codecs="avc1.4d401f, mp4a.40.2"', height, width: 1280, contentLength: '8', bitrate: 40, itag: 22 },
+          { url: 'https://rr1.googlevideo.com/p' + height, mimeType: 'video/mp4; codecs="avc1.4d401f, mp4a.40.2"', height, width: 1280, contentLength: '8', bitrate: 40, itag: 22 },
         ],
       },
     };
@@ -342,8 +342,8 @@ function playerAt(height, { progressive = false } = {}) {
     videoDetails: { title: 'adaptive' },
     streamingData: {
       adaptiveFormats: [
-        { url: 'https://example.com/v' + height, mimeType: 'video/mp4; codecs="avc1.4d401f"', height, width: 1280, contentLength: '10', bitrate: height, itag: height >= 1080 ? 137 : 136 },
-        { url: 'https://example.com/a' + height, mimeType: 'audio/mp4; codecs="mp4a.40.2"', contentLength: '5', bitrate: 50, itag: 140 },
+        { url: 'https://rr1.googlevideo.com/v' + height, mimeType: 'video/mp4; codecs="avc1.4d401f"', height, width: 1280, contentLength: '10', bitrate: height, itag: height >= 1080 ? 137 : 136 },
+        { url: 'https://rr1.googlevideo.com/a' + height, mimeType: 'audio/mp4; codecs="mp4a.40.2"', contentLength: '5', bitrate: 50, itag: 140 },
       ],
     },
   };
@@ -358,11 +358,11 @@ test('pickHdPair keeps a 720 progressive file when adaptive avc1 is missing', ()
   const mixed = pickHdPair({
     streamingData: {
       adaptiveFormats: [
-        { url: 'https://example.com/v360', mimeType: 'video/mp4; codecs="avc1.4d401e"', height: 360, bitrate: 10, itag: 134 },
-        { url: 'https://example.com/a', mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 50, itag: 140 },
+        { url: 'https://rr1.googlevideo.com/v360', mimeType: 'video/mp4; codecs="avc1.4d401e"', height: 360, bitrate: 10, itag: 134 },
+        { url: 'https://rr1.googlevideo.com/a', mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 50, itag: 140 },
       ],
       formats: [
-        { url: 'https://example.com/p720', mimeType: 'video/mp4; codecs="avc1.4d401f, mp4a.40.2"', height: 720, bitrate: 80, itag: 22 },
+        { url: 'https://rr1.googlevideo.com/p720', mimeType: 'video/mp4; codecs="avc1.4d401f, mp4a.40.2"', height: 720, bitrate: 80, itag: 22 },
       ],
     },
   });
@@ -1393,9 +1393,9 @@ test('index.html wires DIRECT_LIMITED and phone-merge 403 to server merge and dr
   assert.doesNotMatch(html, /复制直链」(粘贴到|用) ?Safari/);
   assert.doesNotMatch(html, /请点(下方|下面的|右侧)?「(🔗 )?复制直链」/);
   assert.match(html, /hdErr\.directLimited = !!\(h && \(h\.directOk === false \|\| h\.code === 'DIRECT_LIMITED'\)\)/);
-  assert.match(html, /e\.serverMerge && \(e\.directLimited \|\| code === 'DIRECT_LIMITED'\)\) \{\s*offerServerMerge\(hdSlot, d, best, DIRECT_LIMITED_NOTE/);
-  assert.match(html, /if \(isDirectLimited\(e\) && autoServerMerge\(vid, v\.height \|\| resHeight\(v\)\)\) return;\s*showError\('合并下载失败：/);
-  assert.match(html, /if \(isDirectLimited\(e\) && spec && spec\.v && spec\.height > 0 && autoServerMerge\(spec\.v, spec\.height\)\) return;/);
+  assert.match(html, /e\.serverMerge && \(e\.directLimited \|\| code === 'DIRECT_LIMITED'\)\) \{\s*offerServerMerge\(hdSlot, d, DIRECT_LIMITED_NOTE/);
+  assert.match(html, /if \(isDirectLimited\(e\) && autoServerMerge\(vid\)\) return;\s*showError\('合并下载失败：/);
+  assert.match(html, /if \(isDirectLimited\(e\) && spec && spec\.v && spec\.height > 0 && autoServerMerge\(spec\.v\)\) return;/);
   // 复制直链按钮本身保留
   assert.match(html, /copyBtn\.textContent = '复制直链'/);
 });

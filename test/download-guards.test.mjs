@@ -71,9 +71,9 @@ test('download: Range / If-Range and 206 validators survive actual proxy; failur
 test('ticket: selective UPDATE errors/timeouts cannot fall through to a healthy no-ticket quota',async(t)=>{
  const d=sqliteD1();let inserts=0;
  const faulty={prepare(sql){if(sql.startsWith('UPDATE rate_counter SET n = n + 1'))return{bind(){return this},first(){throw Error('ticket down')}};inserts++;return d.prepare(sql)}};
- assert.equal((await internal.ytExtraTake(req(),{PARSE_DB:faulty},'hd','dQw4w9WgXcQ')).status,503);assert.equal(inserts,0);
+ assert.equal((await internal.ytExtraTake(req(),{PARSE_DB:faulty},'dQw4w9WgXcQ')).status,503);assert.equal(inserts,0);
  t.mock.timers.enable({apis:['setTimeout']});
- const pending=internal.ytExtraTake(req(),{PARSE_DB:{prepare(){return{bind(){return this},first(){return new Promise(()=>{})}}}}},'hd','dQw4w9WgXcQ');
+ const pending=internal.ytExtraTake(req(),{PARSE_DB:{prepare(){return{bind(){return this},first(){return new Promise(()=>{})}}}}},'dQw4w9WgXcQ');
  t.mock.timers.tick(2100);assert.equal((await pending).status,503);t.mock.timers.reset();
  assert.equal(d.db.prepare('SELECT COUNT(*) AS c FROM rate_counter').get().c,0);
  assert.equal(await internal.ytTicketIssue({PARSE_DB:{prepare(){throw Error('down')}}},'203.0.113.44','dQw4w9WgXcQ'),false);
@@ -111,4 +111,107 @@ test('human-pass endpoint: expired cookie requires fresh verification, refresh a
   r=await worker.fetch(req(undefined,'/api/human-pass',{headers:{cookie:'yt_hp=expired','X-Turnstile-Token':'fresh'}}),e);assert.equal(r.status,200);assert.match(r.headers.get('set-cookie'),/Max-Age=300/);assert.equal(verify,1);
   assert.equal(e.PARSE_DB.db.prepare('SELECT COUNT(*) AS c FROM rate_counter').get().c,0);
  });
+});
+
+test('download: HTTPS and credential/port rules apply to both initial and redirected URLs', async () => {
+  const e=env(sqliteD1()), base='https://rr1.googlevideo.com/v';
+  const unsafe=['http://rr1.googlevideo.com/v', 'https://rr1.googlevideo.com:9000/v',
+    'https://user:pw@rr1.googlevideo.com/v', 'https://badgooglevideo.com/v'];
+  for (const target of unsafe) {
+    const seen=[];
+    await fakeFetch(async(url,opts)=>{
+      seen.push(url);
+      assert.equal(opts.redirect,'manual');
+      return Response.redirect(target,302);
+    },async()=>{
+      const get=url=>worker.fetch(req(undefined,'/api/ytdl?url='+encodeURIComponent(url)),e);
+      assert.equal((await get(target)).status,400);
+      assert.equal((await get(base)).status,400);
+      assert.deepEqual(seen,[base]);
+    });
+  }
+});
+
+test('download: Unicode and reserved filename characters get a valid RFC 5987 header',async()=>{
+  const e=env(sqliteD1()), name="成品🎥 (4)'*.mp4";
+  const path='/api/ytdl?url='+encodeURIComponent('https://rr1.googlevideo.com/v')+'&filename='+encodeURIComponent(name);
+  await fakeFetch(async()=>new Response('media'),async()=>{
+    const r=await worker.fetch(req(undefined,path),e);
+    assert.equal(r.status,200);
+    const header=r.headers.get('content-disposition');
+    assert.match(header,/^attachment; filename="[ -~]+"; filename\*=UTF-8''/);
+    const value=header.split("UTF-8''")[1];
+    assert.doesNotMatch(value,/[()'*]/);
+    assert.equal(decodeURIComponent(value),name);
+    assert.equal(await r.text(),'media');
+  });
+});
+
+test('download: sixth stream takes two D1 calls, denial takes one regardless of slot occupancy',async()=>{
+  const d=sqliteD1(), e=env(d), leases=[];
+  const prepare=d.prepare.bind(d);
+  let calls=0;
+  d.prepare=sql=>{calls++;return prepare(sql);};
+  try {
+    for (let i=0;i<6;i++) {
+      calls=0;
+      const lease=await ytdlReserve(req(),e,'v:A');
+      assert.ok(!lease.deny);
+      assert.equal(calls,2);
+      leases.push(lease);
+    }
+    calls=0;
+    assert.equal((await ytdlReserve(req(),e,'v:A')).deny.status,429);
+    assert.equal(calls,1);
+  } finally { await Promise.all(leases.map(lease=>lease.release())); }
+});
+
+for (const [stage,path] of [
+  ['player','/api/ytdl?v=AAAAAAAAAAA&itag=137&url=https%3A%2F%2Frr1.googlevideo.com%2Fold'],
+  ['media','/api/ytdl?url=https%3A%2F%2Frr1.googlevideo.com%2Ffile'],
+  ['HD','/api/yt-hd?url=AAAAAAAAAAA']
+]) {
+  test('client abort propagates before '+stage+' response headers, stops retries and releases all leases', {timeout:3000}, async t => {
+    const d=sqliteD1(), controller=new AbortController();
+    let calls=0, cancelled=0;
+    t.mock.method(globalThis,'fetch', async (url,{signal})=>{
+      calls++;
+      return new Promise((_,reject)=>{
+        signal.addEventListener('abort',()=>{
+          cancelled++;
+          reject(new Error('cancelled by client'));
+        });
+        controller.abort();
+      });
+    });
+    const r=await worker.fetch(req(undefined,path,{signal:controller.signal}),env(d));
+    assert.equal((await r.json()).ok,false);
+    assert.equal(calls,1);
+    assert.equal(cancelled,1);
+    assert.equal(slots(d),0);
+  });
+}
+
+test('HD lookup shares one deadline across player and visitor attempts, including JSON reads', {timeout:3000}, async t => {
+  const d=sqliteD1(), calls=[];
+  const now=Date.parse('2026-12-21T12:01:00+08:00');
+  t.mock.timers.enable({apis:['Date','setTimeout'],now});
+  t.mock.method(globalThis,'fetch',async (url,{signal})=>{
+    calls.push(url);
+    const body=new ReadableStream({
+      start(c) { signal.addEventListener('abort',()=>c.error(new Error('deadline'))); }
+    });
+    return new Response(body);
+  });
+  const pending=worker.fetch(req(undefined,'/api/yt-hd?url=AAAAAAAAAAA'),env(d));
+  for (let i=1;i<=4;i++) {
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(calls.length,i);
+    t.mock.timers.tick(6000);
+  }
+  const result=await pending;
+  assert.equal((await result.json()).ok,false);
+  assert.equal(calls.filter(url=>url.includes('/player')).length,3);
+  assert.equal(calls.filter(url=>url.includes('/sw.js_data')).length,1);
+  assert.equal(Date.now()-now,24000);
 });

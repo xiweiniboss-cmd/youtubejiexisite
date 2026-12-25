@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import worker, {resourceSpend,resourceLease,MERGE_READ_POLICY as P,FEEDBACK_BODY_MAX,_resetMergeReadCaches} from '../_worker.js';
+import worker, {resourceSpend,resourceLease,MERGE_READ_POLICY as P,_resetMergeReadCaches} from '../_worker.js';
 import {sqliteD1} from './helpers/d1.mjs';
 const req=(path,ip='203.0.113.8',headers={},init={})=>new Request('https://youtubejiexisite.pages.dev'+path,{...init,headers:{'cf-connecting-ip':ip,...headers}});
 const env=()=>({PARSE_DB:sqliteD1(),YT_MERGE_TOKEN:'mock-only',YT_MERGE_BASE:'https://merge.invalid',TURNSTILE_SECRET_KEY:'secret',TURNSTILE_SITE_KEY:'public'});
@@ -118,4 +118,59 @@ test('file: exhausted byte budget cancels source before reading; per-job budget 
   e.PARSE_DB.db.prepare('INSERT OR REPLACE INTO rate_counter VALUES(?,?,?,?)').run(`res:file:d:${day}:job:job-123456`,P.filePerJobDay,Date.now(),Date.now()+86400000);
   assert.equal((await worker.fetch(req(file),e)).status,429);assert.equal(calls,1);
  });
+});
+
+test('file: all limits apply together, a denied IP cannot burn the remaining global pool', async () => {
+  const e=env(), db=e.PARSE_DB.db;
+  const minute=Math.floor(Date.now()/60000), day=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+  const exhausted='res:file:d:'+day+':ip:203.0.113.8';
+  db.prepare('INSERT INTO rate_counter VALUES(?,?,?,?)').run(exhausted,P.filePerDay,Date.now(),Date.now()+86400000);
+  await mocked(async()=>assert.fail('denied before dispatch'),async()=>{
+    assert.equal((await worker.fetch(req(file),e)).status,429);
+  });
+  for(const key of ['res:file:m:'+minute+':all','res:file:d:'+day+':all','res:file:d:'+day+':job:job-123456']){
+    assert.equal(db.prepare('SELECT n FROM rate_counter WHERE k=?').get(key),undefined);
+  }
+});
+
+test('file: a warm range takes at most five budget round trips including batch leases and release', async () => {
+  const e=env(), d=e.PARSE_DB;
+  const prepare=d.prepare.bind(d), batch=d.batch.bind(d);
+  let trips=0, batches=0;
+  d.batch=statements=>{trips++;batches++;return batch(statements);};
+  d.prepare=sql=>{
+    const statement=prepare(sql);
+    for(const type of ['run','first','all']) {
+      const call=statement[type].bind(statement);
+      statement[type]=()=>{if (sql.includes('rate_counter')) trips++;return call();};
+    }
+    return statement;
+  };
+  await mocked(async (url,init)=>{
+    const prefix=init.headers.Range==='bytes=0-524287';
+    const size=prefix?524288:1;
+    return new Response(new Uint8Array(size),{status:206,headers:{
+      'Content-Type':'video/mp4','Content-Length':String(size),'ETag':'"v2"',
+      'Content-Range':prefix?'bytes 0-524287/1048576':'bytes 1000000-1000000/1048576'
+    }});
+  },async()=>{
+    for (const range of ['bytes=0-524287','bytes=1000000-1000000']) {
+      trips=0;batches=0;
+      const result=await worker.fetch(req(file,undefined,{Range:range}),e);
+      assert.equal(result.status,206);
+      await result.arrayBuffer();
+      assert.equal(batches,1);
+      assert.ok(trips<=5,'D1 round trips: '+trips);
+    }
+  });
+});
+
+test('file: failed or incomplete D1 batches reject before reading any media', async () => {
+  await mocked(async()=>assert.fail('must not reach origin'),async()=>{
+    for (const batch of [async()=>{throw Error('D1 unavailable')}, async()=>[{}], async()=>[{success:false},{success:false}]]) {
+      const e=env();
+      e.PARSE_DB.batch=batch;
+      assert.equal((await worker.fetch(req(file),e)).status,503);
+    }
+  });
 });

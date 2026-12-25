@@ -88,3 +88,24 @@ for(const event of ['expired-callback','timeout-callback'])test(`${event} never 
   assert.equal(x.renders,2);assert.equal(passCalls(x).length,1);
   assert.equal(x.callbacks.retry,'never');assert.equal(x.callbacks['refresh-expired'],'manual');
 });
+
+test('compact sizing does not duplicate classes across retries, and the token wakes the waiter without polling', async () => {
+  const x = humanUI(), box = x.ctx.$('tsParseWidget');
+  box.className = 'ts-parse';
+  box.clientWidth = 250;
+  const delays = [], schedule = x.ctx.setTimeout;
+  x.ctx.setTimeout = (fn, ms) => { delays.push(ms); return schedule(fn, ms); };
+  for (const width of [250,250,400]) {
+    box.clientWidth = width;
+    const pending = x.ctx.humanReady();
+    await x.flush();
+    assert.equal(box.className, width < 300 ? 'ts-parse ts-compact' : 'ts-parse');
+    x.setToken('fresh');
+    x.callbacks.callback('fresh');
+    await x.flush();
+    assert.equal(x.ctx._humanReadyPending, null);
+    await pending;
+    x.ctx.retireParseTs();
+  }
+  assert.ok(!delays.includes(300));
+});

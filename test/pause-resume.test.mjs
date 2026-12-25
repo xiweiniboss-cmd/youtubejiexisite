@@ -246,16 +246,21 @@ test('416 is terminal instead of retrying the same impossible range',async()=>{
   await assert.rejects(api.getProxy('/file',null,()=>{}),{code:'RANGE_NOT_SATISFIABLE'});assert.equal(o.calls.length,1);
 });
 
-test('actual D1 stream leases are released on pause and resumed ranges reuse one counted task',async()=>{
+test('actual D1 stream leases are released on pause and resumed ranges reuse one counted task',async t=>{
   const {sqliteD1}=await import('./helpers/d1.mjs');
-  const {ytdlReserve,ytdlLeasedResponse}=await import('../_worker.js');
+  const {default:worker}=await import('../_worker.js');
   const d=sqliteD1(),o=origin({length:160}),slots=()=>d.db.prepare("SELECT COUNT(*) AS c FROM rate_counter WHERE k LIKE 'yds:%'").get().c;
   let paused=false,maxSlots=0;
-  const api=load(async(url,init)=>{
-    const request=new Request('https://youtubejiexisite.pages.dev/api/ytdl',{headers:{...init.headers,'CF-Connecting-IP':'203.0.113.77'},signal:init.signal});
-    const lease=await ytdlReserve(request,{PARSE_DB:d},'v:resume-test');assert.ok(!lease.deny);
+  const path='https://youtubejiexisite.pages.dev/api/ytdl?url='+encodeURIComponent('https://rr1.googlevideo.com/video');
+  // Exercise the whole proxy, including aborts during the asynchronous D1
+  // reservation, before any upstream response body has been acquired.
+  t.mock.method(globalThis, 'fetch', (url, init) => {
     maxSlots=Math.max(maxSlots,slots());
-    return ytdlLeasedResponse(await o.fetch(url,init),lease,request);
+    return o.fetch(url,init);
+  });
+  const api=load(async(url,init)=>{
+    const request=new Request(path,{headers:{...init.headers,'CF-Connecting-IP':'203.0.113.77'},signal:init.signal});
+    return worker.fetch(request,{PARSE_DB:d,TURNSTILE_DISABLED:'1'});
   });
   const c=api.createControl(),p=api.getProxy('/file',null,n=>{if(n>=40&&!paused){paused=true;c.pause();}},c);
   await until(()=>c.state==='paused');await until(()=>slots()===0);await until(()=>o.live===0);

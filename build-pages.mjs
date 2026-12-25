@@ -1,10 +1,11 @@
 // Cloudflare Pages output: dist/. Only the default fetch handler is an entry
 // point. The source also exports constants and helpers for Node tests.
 import { build } from 'esbuild';
-import { cp, mkdir } from 'node:fs/promises';
+import { cp, mkdir, rm } from 'node:fs/promises';
 
+await rm('dist',{recursive:true,force:true});
 await mkdir('dist',{recursive:true});
-for (const asset of ['index.html','christmas-2026.js','video-save.js','video-save.css','closure-walk.svg','rossi-walk.svg','rossi-pet.svg','jiexi.css','coast.css','coast.js','coast-breeze.svg','rossi-coast.webp','rossi-motion.mp4','rossi-mobile.mp4','skins.css','skins.js','closure.webp','closure-motion.js','closure-actor.webp','closure-plate.webp','og.png','pet-chat.js','ytmerge.js','fonts','ffmpeg']) {
+for (const asset of ['_headers','index.html','christmas-2026.js','video-save.js','video-save.css','closure-walk.svg','rossi-walk.svg','rossi-pet.svg','jiexi.css','coast.css','coast.js','rossi-coast.webp','skins.css','skins.js','closure.webp','closure-motion.js','closure-actor.webp','closure-pet.webp','closure-plate.webp','og.png','pet-chat.js','ytmerge.js','server-status.js','fonts','ffmpeg']) {
   await cp(asset,'dist/'+asset,{recursive:true});
 }
 await build({

@@ -12,6 +12,7 @@ export function humanUI(options={}) {
     setTimeout(fn,ms){const timer={fn,at:now+ms};timers.add(timer);return timer;},
     clearTimeout(timer){timers.delete(timer);},
     document:{createElement(){return {remove(){this.removed=true;}};},head:{appendChild(script){scripts.push(script);}},getElementById(id){return elements[id] ||= {style:{},className:'',textContent:'',clientWidth:400,
+      classList:{toggle(name,value){ const el=elements[id], set=new Set(el.className.split(' ').filter(Boolean)); if(value)set.add(name);else set.delete(name); el.className=[...set].join(' '); }},
       scrollIntoView(){scrolls++;events.push('reveal');},querySelector(){return {};}};}},
     fetch:async(url,init)=>{calls.push({url,init});if(url==='/api/turnstile-key'){if(options.keyFetch)return options.keyFetch();return Response.json({ok:true,required:true,siteKey:'public-test-site-key'});}
       if(options.fetch)return options.fetch(url,init);

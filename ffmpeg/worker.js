@@ -32,11 +32,14 @@ const load = async ({ coreURL: _coreURL, wasmURL: _wasmURL, workerURL: _workerUR
         // Encoded wasmURL and workerURL in the URL as a hack to fix locateFile issue.
         mainScriptUrlOrBlob: `${coreURL}#${btoa(JSON.stringify({ wasmURL, workerURL }))}`,
     });
-    ffmpeg.setLogger((data) => self.postMessage({ type: FFMessageType.LOG, data }));
-    ffmpeg.setProgress((data) => self.postMessage({
-        type: FFMessageType.PROGRESS,
-        data,
-    }));
+    ffmpeg.setLogger(() => {});
+    let percent = -1;
+    ffmpeg.setProgress((data) => {
+        const next = Math.round(data.progress * 100);
+        if (!Number.isFinite(next) || next <= percent) return;
+        percent = next;
+        self.postMessage({ type: FFMessageType.PROGRESS, data });
+    });
     return first;
 };
 const exec = ({ args, timeout = -1 }) => {
@@ -46,45 +49,13 @@ const exec = ({ args, timeout = -1 }) => {
     ffmpeg.reset();
     return ret;
 };
-const ffprobe = ({ args, timeout = -1 }) => {
-    ffmpeg.setTimeout(timeout);
-    ffmpeg.ffprobe(...args);
-    const ret = ffmpeg.ret;
-    ffmpeg.reset();
-    return ret;
-};
 const writeFile = ({ path, data }) => {
     ffmpeg.FS.writeFile(path, data);
     return true;
 };
 const readFile = ({ path, encoding }) => ffmpeg.FS.readFile(path, { encoding });
-// TODO: check if deletion works.
-const deleteFile = ({ path }) => {
-    ffmpeg.FS.unlink(path);
-    return true;
-};
-const rename = ({ oldPath, newPath }) => {
-    ffmpeg.FS.rename(oldPath, newPath);
-    return true;
-};
-// TODO: check if creation works.
 const createDir = ({ path }) => {
     ffmpeg.FS.mkdir(path);
-    return true;
-};
-const listDir = ({ path }) => {
-    const names = ffmpeg.FS.readdir(path);
-    const nodes = [];
-    for (const name of names) {
-        const stat = ffmpeg.FS.stat(`${path}/${name}`);
-        const isDir = ffmpeg.FS.isDir(stat.mode);
-        nodes.push({ name, isDir });
-    }
-    return nodes;
-};
-// TODO: check if deletion works.
-const deleteDir = ({ path }) => {
-    ffmpeg.FS.rmdir(path);
     return true;
 };
 const mount = ({ fsType, options, mountPoint }) => {
@@ -93,10 +64,6 @@ const mount = ({ fsType, options, mountPoint }) => {
     if (!fs)
         return false;
     ffmpeg.FS.mount(fs, options, mountPoint);
-    return true;
-};
-const unmount = ({ mountPoint }) => {
-    ffmpeg.FS.unmount(mountPoint);
     return true;
 };
 self.onmessage = async ({ data: { id, type, data: _data }, }) => {
@@ -112,35 +79,17 @@ self.onmessage = async ({ data: { id, type, data: _data }, }) => {
             case FFMessageType.EXEC:
                 data = exec(_data);
                 break;
-            case FFMessageType.FFPROBE:
-                data = ffprobe(_data);
-                break;
             case FFMessageType.WRITE_FILE:
                 data = writeFile(_data);
                 break;
             case FFMessageType.READ_FILE:
                 data = readFile(_data);
                 break;
-            case FFMessageType.DELETE_FILE:
-                data = deleteFile(_data);
-                break;
-            case FFMessageType.RENAME:
-                data = rename(_data);
-                break;
             case FFMessageType.CREATE_DIR:
                 data = createDir(_data);
                 break;
-            case FFMessageType.LIST_DIR:
-                data = listDir(_data);
-                break;
-            case FFMessageType.DELETE_DIR:
-                data = deleteDir(_data);
-                break;
             case FFMessageType.MOUNT:
                 data = mount(_data);
-                break;
-            case FFMessageType.UNMOUNT:
-                data = unmount(_data);
                 break;
             default:
                 throw ERROR_UNKNOWN_MESSAGE_TYPE;

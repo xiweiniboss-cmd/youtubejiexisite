@@ -17,7 +17,6 @@ export class FFmpeg {
      */
     #resolves = {};
     #rejects = {};
-    #logEventCallbacks = [];
     #progressEventCallbacks = [];
     loaded = false;
     /**
@@ -25,6 +24,7 @@ export class FFmpeg {
      */
     #registerHandlers = () => {
         if (this.#worker) {
+            this.#worker.onerror = this.#worker.onmessageerror = () => this.terminate();
             this.#worker.onmessage = ({ data: { id, type, data }, }) => {
                 switch (type) {
                     case FFMessageType.LOAD:
@@ -32,20 +32,11 @@ export class FFmpeg {
                         this.#resolves[id](data);
                         break;
                     case FFMessageType.MOUNT:
-                    case FFMessageType.UNMOUNT:
                     case FFMessageType.EXEC:
-                    case FFMessageType.FFPROBE:
                     case FFMessageType.WRITE_FILE:
                     case FFMessageType.READ_FILE:
-                    case FFMessageType.DELETE_FILE:
-                    case FFMessageType.RENAME:
                     case FFMessageType.CREATE_DIR:
-                    case FFMessageType.LIST_DIR:
-                    case FFMessageType.DELETE_DIR:
                         this.#resolves[id](data);
-                        break;
-                    case FFMessageType.LOG:
-                        this.#logEventCallbacks.forEach((f) => f(data));
                         break;
                     case FFMessageType.PROGRESS:
                         this.#progressEventCallbacks.forEach((f) => f(data));
@@ -77,18 +68,12 @@ export class FFmpeg {
         });
     };
     on(event, callback) {
-        if (event === "log") {
-            this.#logEventCallbacks.push(callback);
-        }
-        else if (event === "progress") {
+        if (event === "progress") {
             this.#progressEventCallbacks.push(callback);
         }
     }
     off(event, callback) {
-        if (event === "log") {
-            this.#logEventCallbacks = this.#logEventCallbacks.filter((f) => f !== callback);
-        }
-        else if (event === "progress") {
+        if (event === "progress") {
             this.#progressEventCallbacks = this.#progressEventCallbacks.filter((f) => f !== callback);
         }
     }
@@ -150,34 +135,6 @@ export class FFmpeg {
         data: { args, timeout },
     }, undefined, signal);
     /**
-     * Execute ffprobe command.
-     *
-     * @example
-     * ```ts
-     * const ffmpeg = new FFmpeg();
-     * await ffmpeg.load();
-     * await ffmpeg.writeFile("video.avi", ...);
-     * // Getting duration of a video in seconds: ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 video.avi -o output.txt
-     * await ffmpeg.ffprobe(["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", "video.avi", "-o", "output.txt"]);
-     * const data = ffmpeg.readFile("output.txt");
-     * ```
-     *
-     * @returns `0` if no error, `!= 0` if timeout (1) or error.
-     * @category FFmpeg
-     */
-    ffprobe = (
-    /** ffprobe command line args */
-    args, 
-    /**
-     * milliseconds to wait before stopping the command execution.
-     *
-     * @defaultValue -1
-     */
-    timeout = -1, { signal } = {}) => this.#send({
-        type: FFMessageType.FFPROBE,
-        data: { args, timeout },
-    }, undefined, signal);
-    /**
      * Terminate all ongoing API calls and terminate web worker.
      * `FFmpeg.load()` must be called again before calling any other APIs.
      *
@@ -227,13 +184,6 @@ export class FFmpeg {
             data: { fsType, options, mountPoint },
         }, trans);
     };
-    unmount = (mountPoint) => {
-        const trans = [];
-        return this.#send({
-            type: FFMessageType.UNMOUNT,
-            data: { mountPoint },
-        }, trans);
-    };
     /**
      * Read data from ffmpeg.wasm.
      *
@@ -259,48 +209,12 @@ export class FFmpeg {
         data: { path, encoding },
     }, undefined, signal);
     /**
-     * Delete a file.
-     *
-     * @category File System
-     */
-    deleteFile = (path, { signal } = {}) => this.#send({
-        type: FFMessageType.DELETE_FILE,
-        data: { path },
-    }, undefined, signal);
-    /**
-     * Rename a file or directory.
-     *
-     * @category File System
-     */
-    rename = (oldPath, newPath, { signal } = {}) => this.#send({
-        type: FFMessageType.RENAME,
-        data: { oldPath, newPath },
-    }, undefined, signal);
-    /**
      * Create a directory.
      *
      * @category File System
      */
     createDir = (path, { signal } = {}) => this.#send({
         type: FFMessageType.CREATE_DIR,
-        data: { path },
-    }, undefined, signal);
-    /**
-     * List directory contents.
-     *
-     * @category File System
-     */
-    listDir = (path, { signal } = {}) => this.#send({
-        type: FFMessageType.LIST_DIR,
-        data: { path },
-    }, undefined, signal);
-    /**
-     * Delete an empty directory.
-     *
-     * @category File System
-     */
-    deleteDir = (path, { signal } = {}) => this.#send({
-        type: FFMessageType.DELETE_DIR,
         data: { path },
     }, undefined, signal);
 }

@@ -204,7 +204,8 @@ test('replacing a history probe clears its timeout immediately and ignores a lat
   await p.start('B');
   const before=p.snapshot();
   assert.ok(p.calls[0].init.signal.aborted);
-  assert.equal(p.timers.size,0);
+  assert.equal(p.timers.size,1, 'only B submission deadline remains');
+  assert.ok(p.timers.has(p.c.mergeTask.timeout));
   const old=response();
   p.calls[0].resolve(old);
   await flush();
@@ -543,4 +544,37 @@ test('late submission cannot unlock a new task on the same card or replace its h
   assert.equal(hint.textContent,text);
   assert.equal(p.c.humanToken(),'B-token');
   p.hide();
+});
+
+test('large-file hand-off cancels the probe deadline and releases its card button', async () => {
+  const { p, button, probe } = cardPage();
+  const call = await probe();
+  const decisions = [];
+  p.c.window.JxVideoSave.large = (...args) => { decisions.push(args); return true; };
+  call.resolve(response(120 * 1048576));
+  await flush();
+  assert.deepEqual(decisions, [['/api/yt1080-file?id=A', 'A.mp4']]);
+  assert.equal(p.c.mergeTask, null);
+  assert.equal(button.disabled, false);
+  assert.equal(p.btn.disabled, false);
+  assert.equal(p.timers.size, 0);
+  const before = p.snapshot();
+  await p.advance(60000);
+  assert.deepEqual(p.snapshot(), before);
+  assert.doesNotMatch(p.status.textContent, /超时/);
+});
+
+test('submission deadline aborts the POST and a late response cannot start polling', async () => {
+  const p = setup();
+  await p.start('A');
+  const call = p.calls[0];
+  await p.advance(30000);
+  assert.equal(call.init.signal.aborted, true);
+  assert.equal(p.btn.disabled, false);
+  assert.equal(p.c.mergeTask, null);
+  assert.match(p.status.textContent, /提交超时/);
+  call.resolve(Response.json({ok:true, job_id:'late'}));
+  await flush();
+  assert.equal(p.intervals.size, 0);
+  assert.equal(p.timers.size, 0);
 });

@@ -106,3 +106,36 @@ test('in-page merge uses both tracks and saves a result larger than the shared l
   assert.equal(p.timers.size,0);
   assert.equal(p.get('dlPause').onclick,null);
 });
+
+for (const result of [
+  {ok:true,video:{url:'https://example.invalid/hd',height:1080},audio:{url:'https://example.invalid/a'}},
+  {ok:false,code:'DIRECT_LIMITED',serverMerge:true},
+  {ok:false,code:'HUMAN_REQUIRED'}
+]) test('late HD result cannot replace a new card or its challenge (' + (result.code || 'success') + ')',async () => {
+  const p = setup(), c = p.context, checks = [], human = [];
+  const rows = [], list = p.get('resList');
+  c.window.YTMerge = {};
+  Object.assign(c, {resultBox:p.get('result'), mediaBox:p.get('mediaBox'), resList:list,
+    humanDone:(token,response)=>{human.push(response);return false;},
+    fetch(url,init){const deferred=Promise.withResolvers();checks.push({...deferred,url,init});return deferred.promise;}
+  });
+  c.document.createElement = () => ({style:{}, appendChild(){}});
+  c.dlHint.getAttribute = () => '';
+  list.appendChild = row => rows.push(row);
+  runInNewContext(section('  var ITAG_H = ', '  /* 解析区人机验证'), c);
+  for (const id of ['A','B']) {
+    c.renderResult({title:id, videoId:id, resources:[{url:'https://example.invalid/?itag=136'},{url:'https://example.invalid/?itag=140'}]});
+  }
+  assert.equal(checks[0].init.signal.aborted, true);
+  assert.equal(checks[1].init.signal.aborted, false);
+  const newest = rows.filter(row=>row.id==='redfoxMergeBtn').at(-1);
+  assert.ok(newest);
+  checks[0].resolve(Response.json(result));
+  await flush();
+  assert.equal(human.length, 0);
+  assert.notEqual(newest.style.display, 'none');
+  checks[1].resolve(Response.json({ok:false,error:'No HD'}));
+  await flush();
+  assert.equal(human.length, 1);
+  assert.equal(p.timers.size, 0);
+});

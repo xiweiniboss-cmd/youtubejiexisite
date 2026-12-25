@@ -59,7 +59,7 @@ const PARSE = '/api/parse?url=' + encodeURIComponent('https://youtu.be/dQw4w9WgX
 const reachedParse = (r) => r.resp.status === 503 && /解析服务暂不可用/.test(r.body.error);
 
 test('turnstile: gated path list is exactly the parse entry points', () => {
-  assert.deepEqual([...HUMAN_PATHS].sort(), ['/api/human-pass', '/api/parse', '/api/yt-direct', '/api/yt-hd', '/api/yt1080-start', '/api/ytdl']);
+  assert.deepEqual([...HUMAN_PATHS].sort(), ['/api/human-pass', '/api/parse', '/api/yt-hd', '/api/yt1080-start', '/api/ytdl']);
 });
 
 test('turnstile: missing token -> 403 with Chinese error, siteverify not called, handler not reached', async () => {
@@ -127,12 +127,11 @@ test('turnstile: second parse replaying the single-use token without a pass is r
   });
 });
 
-test('turnstile: yt-hd / ytdl / yt1080-start / yt-direct without a pass -> 403, nothing upstream is called', async () => {
+test('turnstile: yt-hd / ytdl / yt1080-start without a pass -> 403, nothing upstream is called', async () => {
   const f = fakeFetch();
   await withFetch(f.fn, async () => {
     for (const p of ['/api/yt-hd?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ', '/api/ytdl?v=dQw4w9WgXcQ&itag=137',
-      '/api/ytdl?url=https%3A%2F%2Frr1---sn.googlevideo.com%2Fvideoplayback', '/api/yt1080-start?url=https%3A%2F%2Fyoutu.be%2Fabc',
-      '/api/yt-direct?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ']) {
+      '/api/ytdl?url=https%3A%2F%2Frr1---sn.googlevideo.com%2Fvideoplayback', '/api/yt1080-start?url=https%3A%2F%2Fyoutu.be%2Fabc']) {
       const r = await call(p, { ...ENV, YT_MERGE_TOKEN: 'm', ...permitted, REDFOX_API_KEY: 'k' }, { method: p.includes('1080') ? 'POST' : 'GET' });
       assert.equal(r.resp.status, 403, p);
       assert.equal(r.body.code, 'HUMAN_REQUIRED', p);
@@ -250,8 +249,8 @@ test('turnstile: status / ping / stats / key / merge status+file are not gated',
     const env = { TURNSTILE_DISABLED: '1', ...ENV, TURNSTILE_SITE_KEY: ' 0x4AAAA-public ' };
     assert.equal((await call('/api/ping', env)).resp.status, 200);
     assert.equal((await call('/api/stats', env)).body.ok, true);
-    assert.deepEqual((await call('/api/turnstile-key', env)).body, { ok: true, siteKey: '0x4AAAA-public', required: true, attach: false });
-    assert.deepEqual((await call('/api/turnstile-key', {})).body, { ok: true, siteKey: '', required: false, attach: false });
+    assert.deepEqual((await call('/api/turnstile-key', env)).body, { ok: true, siteKey: '0x4AAAA-public', required: true });
+    assert.deepEqual((await call('/api/turnstile-key', {})).body, { ok: true, siteKey: '', required: false });
     assert.notEqual((await call('/api/server-status', env)).resp.status, 403);
     assert.notEqual((await call('/api/queue', env)).resp.status, 403);
     const st = await call('/api/yt1080-status?id=job-0001', env);
@@ -351,7 +350,7 @@ test('index.html: load-state UI strings, bounded 30s weak-network timeout, compa
   assert.match(html, /<div id="tsParseWidget" class="ts-parse"><\/div>\n\s*<div id="tsParseState"/);
   assert.match(html, /var TS_RENDER_TIMEOUT_MS = 30000;/);
   assert.match(html, /\.ts-parse\.ts-compact\{ display:flex; justify-content:center; \}/);
-  assert.match(html, /if \(compact\) box\.className \+= ' ts-compact';/);
+  assert.match(html, /box\.classList\.toggle\('ts-compact', compact\)/);
   assert.ok(!/\}\)\.catch\(function\(\)\{\}\);\n\n\s*\/\* 反馈表单/.test(html), 'widget load failure is no longer swallowed');
   assert.match(html, /if \(humanDone\('', e\)\) \{ showError\('下载失败：' \+ humanMsg\(e\)\); return; \}/);
   assert.match(html, /if \(humanDone\('', e\)\) \{ showError\('合并下载失败：' \+ humanMsg\(e\)\); return; \}/);

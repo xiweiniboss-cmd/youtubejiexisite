@@ -105,7 +105,7 @@ test('没过人机验证 / 被冷却拦下的请求不写 D1；被拉黑的人�
     while (jobs.length) await jobs.shift();
     assert.equal(d1.db.prepare('SELECT count(*) c FROM parse_log').get().c, 0, '没过人机验证不该写');
     assert.equal(upstream, 0);
-    for (const p of ['/api/ytdl?url=x', '/api/yt-direct?url=x', '/api/yt1080-file?id=x']) {
+    for (const p of ['/api/ytdl?url=x', '/api/yt1080-file?id=x']) {
       const h = { 'cf-connecting-ip': '203.0.113.66' };
       const r = await worker.fetch(new Request('https://youtubejiexisite.pages.dev' + p, { headers: h }), { PARSE_DB: d1 }, ctx);
       if (p.startsWith('/api/yt1080-file')) assert.equal(r.status, 403, p);

@@ -53,7 +53,7 @@ test('预览部署：解析 / 下载类接口一律 403，不打上游', async (
   let calls = 0;
   globalThis.fetch = async () => { calls++; return new Response('x', { status: 500 }); };
   try {
-    for (const p of ['/api/parse?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ', '/api/ytdl?url=x', '/api/yt-direct?url=x', '/api/yt1080-start', '/api/yt-hd?url=x']) {
+    for (const p of ['/api/parse?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ', '/api/ytdl?url=x', '/api/yt1080-start', '/api/yt-hd?url=x']) {
       const r = await worker.fetch(new Request('https://feat-parse-failure-log.youtubejiexisite.pages.dev' + p, { headers: { 'cf-connecting-ip': '198.51.100.9' } }), { ...permitted, REDFOX_API_KEY: 'fake' }, { waitUntil() {} });
       assert.equal(r.status, 403, p);
       assert.match((await r.json()).error, /预览环境/);

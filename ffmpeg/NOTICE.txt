@@ -1,4 +1,4 @@
-本目录中的七个 JavaScript 模块与 @ffmpeg/ffmpeg 0.12.15 发布包 dist/esm 对应文件逐字节一致。
+本目录中的 JavaScript 模块基于 @ffmpeg/ffmpeg 0.12.15 发布包 dist/esm 修改。本站精简了未使用的 API，固定核心版本，加入异常清理，减少日志与进度消息。
 版权声明和 MIT 许可全文见同目录 LICENSE.txt。
 上游：https://github.com/ffmpegwasm/ffmpeg.wasm/tree/v12.15
 发布包：https://www.npmjs.com/package/@ffmpeg/ffmpeg/v/0.12.15

@@ -1,2 +1,2 @@
-export * from "./classes.js";
-export * from "./types.js";
+export { FFmpeg } from "./classes.js";
+export { CORE_VERSION } from "./const.js";

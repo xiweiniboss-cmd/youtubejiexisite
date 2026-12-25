@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html data-holiday="2026" lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -25,10 +25,14 @@
 .ts-parse.ts-compact{ display:flex; justify-content:center; }
 </style>
 <link rel="stylesheet" href="/skins.css">
-<link rel="stylesheet" href="/coast.css?v=pet3">
-<script src="/skins.js?v=perf1"></script>
-<script defer src="/video-save.js?v=11"></script>
-<script defer fetchpriority="high" src="/coast.js?v=perf1"></script>
+<link rel="stylesheet" href="/coast.css?v=layout2">
+<script src="/skins.js?v=perf2"></script>
+<script defer src="/video-save.js?v=12"></script>
+<script defer fetchpriority="high" data-coast-placeholder="粘贴YouTube链接或分享文字…" src="/coast.js?v=layout2"></script>
+<script defer src="/ytmerge.js?v=7"></script>
+</head>
+<body>
+<div id="holiday-slot"></div>
 <script id="jx-device">
 // 防滥用设备 ID：首次访问时在本机浏览器生成一个随机 UUID，解析时放在请求头 X-Device-Id
 var jxDeviceUuid = (function () {
@@ -52,7 +56,7 @@ var jxDeviceUuid = (function () {
 // 设备指纹（尽力而为，不用第三方库）：canvas 渲染 + 屏幕尺寸/色深 + 时区 + 语言 + CPU 核数 + 平台 + UA
 // 拼起来算 SHA-256，取前 32 位十六进制，放在请求头 X-Device-Fp。算不出来（老浏览器 / 非 https）就不带。
 var jxDeviceFp = '';
-(function () {
+function prepareDeviceFp() {
   try {
     if (!window.crypto || !crypto.subtle || !window.TextEncoder) return;
     var parts = [];
@@ -80,7 +84,10 @@ var jxDeviceFp = '';
       jxDeviceFp = hex;
     }, function () {});
   } catch (e) {}
-})();
+}
+// Keep canvas readback off the initial render path.
+if (window.requestIdleCallback) window.requestIdleCallback(prepareDeviceFp, {timeout: 2000});
+else window.addEventListener('load', function () { setTimeout(prepareDeviceFp, 0); }, {once:true});
 function jxParseHeaders(h) {
   h = h || {};
   if (jxDeviceUuid) h['X-Device-Id'] = jxDeviceUuid;
@@ -88,13 +95,7 @@ function jxParseHeaders(h) {
   return h;
 }
 </script>
-<script defer src="/christmas-2026.js"></script>
-</head>
-<body>
   <div class="coast-only coast-scene">
-    <div class="coast-only coast-film" aria-hidden="true">
-      <video id="coastPortrait" data-src="/rossi-motion.mp4" data-mobile-src="/rossi-mobile.mp4" muted loop playsinline preload="none" disablepictureinpicture tabindex="-1"></video>
-    </div>
     <header class="topbar">
       <svg class="coast-only coast-logo" width="40" height="40" aria-hidden="true" viewBox="0 0 40 40">
         <rect width="40" height="40" rx="10" fill="#fff"/><g transform="translate(4.38 9.02) scale(0.122)"><path fill="red" d="M250.346 28.075A32.18 32.18 0 0 0 227.69 5.418C207.824 0 127.87 0 127.87 0S47.912.164 28.046 5.582A32.18 32.18 0 0 0 5.39 28.24c-6.009 35.298-8.34 89.084.165 122.97a32.18 32.18 0 0 0 22.656 22.657c19.866 5.418 99.822 5.418 99.822 5.418s79.955 0 99.82-5.418a32.18 32.18 0 0 0 22.657-22.657c6.338-35.348 8.291-89.1-.164-123.134"/><path fill="#fff" d="m102.421 128.06l66.328-38.418l-66.328-38.418z"/></g>
@@ -132,32 +133,25 @@ function jxParseHeaders(h) {
         <h1><span class="coast-only coast-title latin-name"><span class="platform">YouTube<svg aria-hidden="true" viewBox="0 0 100 80"><path d="M6 49Q11 0 20 2Q28 1 13 50ZM33 53Q68 6 72 18Q77 23 39 59ZM49 70Q99 47 96 65Q95 70 50 78Z"/></svg></span><br>视频解析</span></h1>
         <p class="coast-only coast-sub"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="m10 13 4-4m-6 1-3 3a4.3 4.3 0 0 0 6 6l3-3m-4-8 3-3a4.3 4.3 0 0 1 6 6l-3 3"/></svg>清晰度<i></i><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-4v12l-6-4"/></svg>视频下载<i></i><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h2q7 0 7 8h9m-4-4 4 4-4 4M3 20h2q7 0 7-8"/></svg>音画合并</p>
       </section>
-    </div>
-  </div>
 
-<div class="jx-wrap">
-  <header class="jx-top">
-    <svg class="jx-mark" viewBox="0 0 28 28" width="28" height="28" aria-hidden="true">
-      <path class="jx-mark-crop" d="M5 10V5h5M18 5h5v5M23 18v5h-5M10 23H5v-5" fill="none" stroke="currentColor" stroke-width="1.5"/>
-      <path class="jx-mark-play" d="M12 10.2v7.6l6.4-3.8-6.4-3.8z" fill="currentColor"/>
-    </svg>
-    <div class="jx-brand">
-      <div class="jx-brand-name">YouTube 解析</div>
-      <div class="jx-brand-sub">无水印下载</div>
-    </div>
-    <p class="jx-quota">本站今日剩余成功解析 <b id="quotaCount">-</b> 次</p>
-  </header>
-  <small id="quotaNote" role="status"></small>
-
-  <section class="jx-hero">
-    <div class="jx-lead">
-      <div class="jx-copy">
-        <h1>保存无水印的<br>YouTube 视频</h1>
-        <p class="jx-sub">复制 YouTube 里的分享链接，粘到下面。公开视频可以选清晰度，也能只下音频，再存到这台设备。</p>
-        <p class="jx-count">本站已解析 <b id="parseCount">-</b> 次</p>
-      </div>
-
-      <div class="card jx-work">
+      <div class="card jx-work work-card">
+        <div class="coast-only" data-coast-head>
+        <!-- shared coast label -->
+        <div class="coast-label">
+          <label class="link-label" for="urlInput"><span class="coast-only"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="m10 13 4-4m-6 1-3 3a4.3 4.3 0 0 0 6 6l3-3m-4-8 3-3a4.3 4.3 0 0 1 6 6l-3 3"/></svg></span>作品分享链接</label>
+          <button class="coast-only" id="coastHelp" type="button" aria-controls="coastGuide" aria-expanded="false">如何复制链接<svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1.5 1-1.5 1.5-1.5 2.5m0 3v.1"/></svg></button>
+        </div>
+        <p id="coastGuide" class="coast-only" hidden>打开作品，点击分享按钮，选择「复制链接」，再回到这里粘贴。也可以直接复制浏览器地址栏中的链接。</p>
+        <!-- end shared coast label -->
+        <div class="input-shell">
+          <textarea id="urlInput" placeholder="粘贴 YouTube 分享链接，或整段分享文字" class="coast-entry"></textarea>
+          <div class="input-tools"><button type="button" id="coastClear">清空</button><button type="button" class="btn ghost" id="pasteBtn">粘贴</button></div>
+        </div>
+        </div>
+        <button type="button" class="btn coast-go" id="parseBtn">开始解析</button>
+        <!-- 人机验证：配了 TURNSTILE_SITE_KEY 才显示；每次解析单独验证，下载和合并可复用短期通行证 -->
+        <div id="tsParseWidget" class="ts-parse"></div>
+        <div id="tsParseState" class="hint ts-state" style="display:none" aria-live="polite"></div>
         <!-- 服务器状态（合并服务器）：数据来自 /api/server-status（Worker 代问 EC2，口令不进前端）与 /api/ping。默认折叠成一行 -->
         <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
           <symbol id="srvIcUser" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c1.2-3.6 3.8-5.5 7-5.5s5.8 1.9 7 5.5"/></symbol>
@@ -195,17 +189,16 @@ function jxParseHeaders(h) {
 
         <label class="jx-input-label" for="urlInput">分享文字或链接</label>
         <div class="jx-field">
-          <textarea id="urlInput" placeholder="粘贴 YouTube 分享链接，或整段分享文字"></textarea>
+          <template data-coast-home="input"></template>
           <div class="jx-field-tools">
-            <button type="button" class="btn ghost" id="pasteBtn">粘贴</button>
+            <template data-coast-home="paste"></template>
           </div>
         </div>
-        <button type="button" class="btn" id="parseBtn">开始解析</button>
-        <!-- 人机验证：配了 TURNSTILE_SITE_KEY 才显示；每次解析单独验证，下载和合并可复用短期通行证 -->
-        <div id="tsParseWidget" class="ts-parse"></div>
-        <div id="tsParseState" class="hint ts-state" style="display:none" aria-live="polite"></div>
+        <template data-coast-home="parse"></template>
+        <template data-coast-home="challenge"></template>
+        <template data-coast-home="challengeStatus"></template>
         <!-- 服务器合并：清晰度 + 提交。地址和口令只在 Pages 环境变量 YT_MERGE_BASE / YT_MERGE_TOKEN，不进前端 -->
-        <!-- 任务数来自同域 /api/queue（Worker 转发 EC2 公开的 GET /queue，口令不进前端） -->
+        <!-- 与服务器状态卡片共用同一次 /api/server-status 查询 -->
         <p class="queue-badge" id="queueBadge" aria-live="polite">正在获取…</p>
         <div id="mergeRow" class="jx-merge">
           <select id="mergeQuality" aria-label="合并清晰度">
@@ -221,7 +214,34 @@ function jxParseHeaders(h) {
         <button type="button" class="btn ghost" id="mergeHistoryBtn">合并历史（服务器保留 1 小时）</button>
         <div id="mergeHistoryPanel" style="display:none"></div>
         <p class="hint">请仅保存你自己的作品，或已获授权保存的内容。公开使用音乐前，请核实音乐授权。<span class="coast-hide coast-instructions"><br>在 YouTube App 点「分享」，再点「复制链接」，把链接粘到这里。youtu.be 短链也可以</span><br>下载需要开 VPN，直链走境外<br>只解析公开视频，请勿用于侵权</p>
+        <div class="coast-only coast-stats"><p class="jx-count">本站已解析 <b id="parseCount">-</b> 次</p><p class="jx-quota">本站今日剩余成功解析 <b id="quotaCount">-</b> 次</p><small id="quotaNote" role="status"></small></div>
       </div>
+    </div>
+  </div>
+
+<div class="jx-wrap">
+  <header class="jx-top">
+    <svg class="jx-mark" viewBox="0 0 28 28" width="28" height="28" aria-hidden="true">
+      <path class="jx-mark-crop" d="M5 10V5h5M18 5h5v5M23 18v5h-5M10 23H5v-5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <path class="jx-mark-play" d="M12 10.2v7.6l6.4-3.8-6.4-3.8z" fill="currentColor"/>
+    </svg>
+    <div class="jx-brand">
+      <div class="jx-brand-name">YouTube 解析</div>
+      <div class="jx-brand-sub">无水印下载</div>
+    </div>
+    <template data-coast-home="quota"></template>
+  </header>
+  <template data-coast-home="note"></template>
+
+  <section class="jx-hero">
+    <div class="jx-lead">
+      <div class="jx-copy">
+        <h1>保存无水印的<br>YouTube 视频</h1>
+        <p class="jx-sub">复制 YouTube 里的分享链接，粘到下面。公开视频可以选清晰度，也能只下音频，再存到这台设备。</p>
+        <template data-coast-home="count"></template>
+      </div>
+
+      <template data-coast-home="work"></template>
     </div>
 
     <aside class="jx-moment" aria-hidden="true">
@@ -318,17 +338,6 @@ function jxParseHeaders(h) {
 <script>
 (function(){
   var $ = function(id){ return document.getElementById(id); };
-// 设备ID（防换IP刷次数）：首次访问生成，存 localStorage
-var deviceId = (function(){
-  try {
-    var id = localStorage.getItem('device_id');
-    if (!id) {
-      id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
-      localStorage.setItem('device_id', id);
-    }
-    return id;
-  } catch(e){ return ''; }
-})();
 
   var urlInput = $('urlInput'), parseBtn = $('parseBtn'), loading = $('loading'),
       errBox = $('err'), resultBox = $('result'), mediaBox = $('mediaBox'),
@@ -396,9 +405,8 @@ var deviceId = (function(){
   }
   var DIRECT_LIMITED_NOTE = '直链受限，已自动改用服务器合并';
   // 自动改用服务器合并：在解析结果最上面放一条状态，进度也写在这里。没有视频 ID 时返回 false，由调用方显示原错误。
-  function autoServerMerge(vid, height){
+  function autoServerMerge(vid){
     if (!vid || typeof startServerMerge !== 'function') return false;
-    // height 仅保留原调用签名；清晰度、有声/无声改由用户下拉框 mergeChoice() 决定，不再按浏览器已解析到的高度降级。
     var choice = mergeChoice();
     var box = document.getElementById('autoMergeNote');
     if (!box) {
@@ -433,6 +441,7 @@ var deviceId = (function(){
   }
   // 同一时刻只保留一个下载会话；音视频共用控制器，一起暂停、重验、取消。
   var activeDownload = null;
+  var hdCheck = null;
   var mediaVersion = 0, hideProgressTimer, mergeTask = null;
   // 自动下载成品时把原卡片按钮交给下一阶段，手动下载历史记录则释放原按钮。
   function takeCardButton(owner){
@@ -526,6 +535,11 @@ var deviceId = (function(){
   // 下载完成后保存。苹果设备优先显示保存弹窗。组件未加载时保留原有分享和手动保存路径。
   var _pendingFile = null;
   function clearMedia(){
+    if (hdCheck) {
+      clearTimeout(hdCheck.timer);
+      hdCheck.controller.abort();
+      hdCheck = null;
+    }
     invalidateSave();
     if (activeDownload) {
       activeDownload.cancel();
@@ -642,7 +656,7 @@ var deviceId = (function(){
       // 通行证过期（旧结果过了 5 分钟 / 2 小时）：提示重新验证后重试，不重复解析扣次数
       if (humanDone('', e)) { showError('下载失败：' + humanMsg(e)); return; }
       // 纯音频没有画面高度，不替它去合并视频。
-      if (isDirectLimited(e) && spec && spec.v && spec.height > 0 && autoServerMerge(spec.v, spec.height)) return;
+      if (isDirectLimited(e) && spec && spec.v && spec.height > 0 && autoServerMerge(spec.v)) return;
       showError('下载失败：' + formatDlError(e) + '\n\n直链有时效，超时请重新解析。');
     });
   }
@@ -652,7 +666,10 @@ var deviceId = (function(){
     264:1440,266:2160,271:1440,272:2160,278:144,298:720,299:1080,302:720,303:1080,308:1440,313:2160,315:2160,
     394:144,395:240,396:360,397:480,398:720,399:1080,400:1440,401:2160,694:144,695:240,696:360,697:480,698:720,699:1080};
   var ITAG_AUDIO = {139:1,140:1,141:1,171:1,249:1,250:1,251:1,599:1,600:1};
-  function urlParam(u, k){ var m = String(u || '').match(new RegExp('[?&]' + k + '=([^&]*)')); return m ? decodeURIComponent(m[1]) : ''; }
+  function urlParam(u, k){
+    var m = String(u || '').match(new RegExp('[?&]' + k + '=([^&]*)'));
+    try { return m ? decodeURIComponent(m[1]) : ''; } catch { return ''; }
+  }
   function itagOf(r){ return +urlParam(r.url, 'itag') || 0; }
   function isAudio(r){
     var it = itagOf(r), mime = urlParam(r.url, 'mime');
@@ -719,9 +736,7 @@ var deviceId = (function(){
     ]); }).then(function(r){
       if (activeDownload !== control) return;
       mergingDownload(control);
-      return window.YTMerge.preload(function(t){ stage(t,92); }).then(function(){
-        return window.YTMerge.merge(r[0], r[1], function(t){ stage(t, 95); });
-      });
+      return window.YTMerge.merge(r[0], r[1], function(t){ stage(t, 95); });
     }).then(function(out){
       if (activeDownload !== control) return;
       __hkSave(out, fileName(title + '_' + (v.height || resHeight(v) || 'HD') + 'P', 'mp4'));
@@ -732,7 +747,7 @@ var deviceId = (function(){
       control.fail(e); finishDownload(control);
       hideDlProg();
       if (humanDone('', e)) { showError('合并下载失败：' + humanMsg(e)); return; }
-      if (isDirectLimited(e) && autoServerMerge(vid, v.height || resHeight(v))) return;
+      if (isDirectLimited(e) && autoServerMerge(vid)) return;
       showError('合并下载失败：' + formatDlError(e) + '\n\n手机里合并不了时，用「服务器合并」。');
     }).then(function(){ if (activeDownload === control) finishDownload(control); _merging = false; btn.disabled = false; btn.textContent = old; });
   }
@@ -745,7 +760,7 @@ var deviceId = (function(){
     return msg;
   }
 
-  function offerServerMerge(slot, d, best, note){
+  function offerServerMerge(slot, d, note){
     slot.innerHTML = '';
     var choice = mergeChoice();
     var hb = document.createElement('button');
@@ -823,7 +838,13 @@ var deviceId = (function(){
       resList.appendChild(hdSlot);
       if (window.YTMerge && (d.videoId || '')) {
         hdSlot.innerHTML = '<div class="hint">正在获取可用画质…</div>';
-        fetch('/api/yt-hd?url=' + encodeURIComponent('https://youtu.be/' + d.videoId)).then(function(r){ return r.json(); }).then(function(h){
+        // Replace the owner before sending. A late body (including a failed
+        // human check) may not mutate a newer card or reset its challenge.
+        var lookup = hdCheck = { controller: new AbortController() };
+        lookup.timer = setTimeout(function(){ lookup.controller.abort(); }, 35000);
+        fetch('/api/yt-hd?url=' + encodeURIComponent('https://youtu.be/' + d.videoId), {signal:lookup.controller.signal})
+          .then(function(r){ return r.json(); }).then(function(h){
+          if (lookup !== hdCheck) return;
           var hdHuman = humanDone('', h);
           var hasPair = h && h.ok && h.video && h.video.url && (h.audio || h.progressive);
           if (!hasPair) {
@@ -858,18 +879,19 @@ var deviceId = (function(){
           }
           hdSlot.appendChild(hb);
           hdSlot.appendChild(ht);
-          var mbOld = document.getElementById('redfoxMergeBtn'); if (mbOld) { mbOld.style.display = 'none'; if (mbOld.nextSibling) mbOld.nextSibling.style.display = 'none'; }
+          hideRedfoxMerge();
         }).catch(function(e){
+          if (lookup !== hdCheck) return;
+          if (lookup.controller.signal.aborted) e = new Error('高清查询超时，可使用下方的下载选项');
           var code = String(e && e.code || '').replace(/[^A-Z0-9_]/g, '');
           // 直链受限：手机里合并必然中途 403，一键按钮直接换成服务器合并，RedFox 直链也不再放在前面。
           if (e && e.serverMerge && (e.directLimited || code === 'DIRECT_LIMITED')) {
-            offerServerMerge(hdSlot, d, best, DIRECT_LIMITED_NOTE + '：YouTube 只给这条视频的开头一小段，手机里合并会中途失败。点上面按钮由服务器下载并合并，大约几分钟。');
-            var mbL = document.getElementById('redfoxMergeBtn');
-            if (mbL) { mbL.style.display = 'none'; if (mbL.nextSibling) mbL.nextSibling.style.display = 'none'; }
+            offerServerMerge(hdSlot, d, DIRECT_LIMITED_NOTE + '：YouTube 只给这条视频的开头一小段，手机里合并会中途失败。点上面按钮由服务器下载并合并，大约几分钟。');
+            hideRedfoxMerge();
             return;
           }
           if (e && e.serverMerge && (code === 'BOT_CHECK' || code === 'UNAVAILABLE')) {
-            var smBtn = offerServerMerge(hdSlot, d, best);
+            var smBtn = offerServerMerge(hdSlot, d);
             if (best && isProgressive(best)) {
               // 机器人墙时 RedFox 往往只给 360P 合流 MP4。它本身有声音、能直接存相册，放在最前面，
               // 服务器合并（几分钟、不一定成功）作为「想要更清晰」的次选。
@@ -885,14 +907,20 @@ var deviceId = (function(){
               hdSlot.insertBefore(pb, hdSlot.firstChild);
               if (smBtn) smBtn.className = 'btn ghost';
             }
-            var mbOld = document.getElementById('redfoxMergeBtn');
-            if (mbOld) { mbOld.style.display = 'none'; if (mbOld.nextSibling) mbOld.nextSibling.style.display = 'none'; }
+            hideRedfoxMerge();
             return;
           }
           hdSlot.innerHTML = '';
           var hfDiv = document.createElement('div'); hfDiv.className = 'hint'; hfDiv.textContent = hdFailText(e);
           hdSlot.appendChild(hfDiv);
+        }).finally(function(){
+          clearTimeout(lookup.timer);
+          if (lookup === hdCheck) hdCheck = null;
         });
+      }
+      function hideRedfoxMerge(){
+        if (mb) mb.style.display = 'none';
+        if (mt) mt.style.display = 'none';
       }
       if (best && bestA && window.YTMerge) {
         var mb = document.createElement('button');
@@ -947,11 +975,11 @@ var deviceId = (function(){
   var TS_MSG_EXPIRED = '验证已过期，请完成人机验证后重试下载或合并';
   var TS_MSG_REJECTED = '人机验证未通过，请重试，不要刷新下载页面';
   var TS_RENDER_TIMEOUT_MS = 30000;
-  var tsState = 'idle', tsRequired = false, tsLoadTimer = null;
+  var tsState = 'idle', tsRequired = false, challengeChanged = null;
   function tsSetState(st, retry){
     if (!retry && tsState === 'ready' && st !== 'ready') return; // 已经渲染出来就不再回退（晚到的超时 / 报错不覆盖）
     tsState = st;
-    if (tsLoadTimer && (st === 'ready' || st === 'failed' || st === 'rejected' || st === 'off')) { clearTimeout(tsLoadTimer); tsLoadTimer = null; }
+    if (challengeChanged) Promise.resolve().then(challengeChanged);
     var el = document.getElementById('tsParseState');
     if (!el) return;
     // 服务器不要求验证（只配了 site key 没配 secret）时，组件加载不出来也不影响解析，不打扰用户
@@ -979,8 +1007,8 @@ var deviceId = (function(){
   var _tsScriptPromise = null;
   function ensureTurnstileScript(){
     if (_tsScriptPromise) return _tsScriptPromise;
-    var script=null, live=true;
-    var load=fetch('/api/turnstile-key').then(function(r){ if(!r.ok) throw new Error('site key unavailable'); return r.json(); }).then(function(j){
+    var script=null, live=true, controller=new AbortController();
+    var load=fetch('/api/turnstile-key', {signal:controller.signal}).then(function(r){ if(!r.ok) throw new Error('site key unavailable'); return r.json(); }).then(function(j){
       if(!live) throw new Error('verification load ended');
       tsRequired = !!(j && j.required);
       if (!j.ok || !j.siteKey) { var ne = new Error('no site key'); ne.noKey = true; throw ne; }
@@ -996,7 +1024,7 @@ var deviceId = (function(){
       });
     });
     _tsScriptPromise = tsBounded(load, TS_RENDER_TIMEOUT_MS, TS_MSG_LOAD_FAIL).catch(function(e){
-      live=false;
+      live=false; controller.abort();
       if(script && script.remove) script.remove();
       _tsScriptPromise=null; // 下次明确点击可重试，不能永久缓存 rejected promise
       throw e;
@@ -1093,7 +1121,7 @@ var deviceId = (function(){
       var box = $('tsParseWidget');
       // 320 宽的手机放不下 300px 标准组件，改用紧凑版（并居中）
       var compact = !!(box && box.clientWidth && box.clientWidth < 300);
-      if (compact) box.className += ' ts-compact';
+      if (box) box.classList.toggle('ts-compact', compact);
       var current=function(){ return epoch === tsWidgetEpoch; };
       var ready = function(){ if(current()) tsSetState('ready'); };
       tsParseWidgetId = turnstile.render('#tsParseWidget', {
@@ -1150,25 +1178,27 @@ var deviceId = (function(){
       function finish(error){
         if(ended) return;
         ended=true; clearTimeout(timer);
+        if (challengeChanged === check) challengeChanged = null;
         if(error){ retireParseTs(); reject(error); } else resolve();
       }
-      function poll(){
-        if(ended) return;
-        // 先查真实时间，再查 token，避免后台节流后的迟到成功复活已超时的恢复。
-        if(Date.now() >= deadline) return finish(new Error('请先完成人机验证：本次等待已超时，请检查网络后再点继续；已下载部分保留，不要刷新页面'));
-        if(initialized){
-          if(tsState === 'off') return finish();
-          if(tsState === 'rejected' || tsState === 'failed') return finish(new Error(tsNeedMsg()));
-          if(tsParseWidgetId !== null && humanToken() !== null){ tsSetState('ready'); return finish(); }
-        }
-        timer=setTimeout(poll,300);
+      // Widget callbacks wake this waiter. A single independent deadline
+      // also covers background tabs where timers may run late.
+      function expire(){ finish(new Error('请先完成人机验证：本次等待已超时，请检查网络后再点继续；已下载部分保留，不要刷新页面')); }
+      function check(){
+        if (ended) return;
+        if (Date.now() >= deadline) return expire();
+        if (!initialized) return;
+        if (tsState === 'off') return finish();
+        if (tsState === 'rejected' || tsState === 'failed') return finish(new Error(tsNeedMsg()));
+        if (tsParseWidgetId !== null && humanToken() !== null) finish();
       }
-      poll();
+      timer = setTimeout(expire, 120000);
+      challengeChanged = check;
       initParseTs().then(function(){
         if(ended) return;
         initialized=true;
-        if(tsState === 'off'){ clearTimeout(timer); poll(); return; }
-        if(tsParseWidgetId === null){ tsSetState('failed',true); return; }
+        if(tsState === 'off') return check();
+        if(tsParseWidgetId === null){ tsSetState('failed',true); return check(); }
         if(humanToken() === null || tsState === 'failed' || tsState === 'rejected'){
           if(hadWidget){
             tsSetState('loading',true);
@@ -1176,7 +1206,7 @@ var deviceId = (function(){
           }
           revealParseTs();
         }
-        clearTimeout(timer); poll();
+        check();
       },finish);
     });
     _humanReadyPending=attempt.then(function(value){ _humanReadyPending=null; return value; },function(e){ _humanReadyPending=null; throw e; });
@@ -1220,7 +1250,6 @@ var deviceId = (function(){
     setParseBtn('解析中…', true);
     loading.style.display = 'block';
     var apiUrl = '/api/parse?url=' + encodeURIComponent(text);
-    if (deviceId) apiUrl += '&deviceId=' + encodeURIComponent(deviceId);
     var headers = jxParseHeaders();
     if (hq) headers['X-Turnstile-Token'] = hq;
     var hUsed = false;
@@ -1290,6 +1319,7 @@ var deviceId = (function(){
     mergeTask = null;
     releaseCardButton(task);
     if (task.poll != null) clearInterval(task.poll);
+    if (task.pollTimeout != null) clearTimeout(task.pollTimeout);
     if (task.timeout != null) clearTimeout(task.timeout);
     task.controller.abort();
     if (task.version === mediaVersion) resetMergeBtn();
@@ -1300,7 +1330,10 @@ var deviceId = (function(){
     return { quality: parts[0], mode: parts[1], label: ($('mergeQuality') && $('mergeQuality').options[$('mergeQuality').selectedIndex].text) || v };
   }
   function loadHistory(){
-    try { return JSON.parse(localStorage.getItem('yt_merge_history') || '[]'); } catch(e){ return []; }
+    try {
+      var rows = JSON.parse(localStorage.getItem('yt_merge_history') || '[]');
+      return Array.isArray(rows) ? rows.filter(function(row){ return row && typeof row.jobId === 'string'; }).slice(0, 20) : [];
+    } catch(e){ return []; }
   }
   function saveHistory(entry){
     var h = loadHistory();
@@ -1326,7 +1359,7 @@ var deviceId = (function(){
         b.onclick = function(){
           // 在途的旧任务可能已插入历史首位，按钮对应的是渲染时的记录。
           var item = h[parseInt(b.getAttribute('data-hist-dl'), 10)];
-          if(item) downloadMerged(item.jobId, item.filename, true);
+          if(item) downloadMerged(item.jobId, item.filename);
         };
       });
       panel.querySelectorAll('[data-hist-del]').forEach(function(b){
@@ -1422,15 +1455,18 @@ var deviceId = (function(){
       if (!(res.status === 200 || res.status === 206) || /json|html/i.test(ct)) return readProxyError(res);
       var size = mergedSizeOf(res);
       try { res.body?.cancel()?.catch(function(){}); } catch(e){}
-      // 单次下载服务器最多放 10 分钟（MERGE_READ_POLICY.streamMs）：100 MB 以上或大小未知，走页面内可「继续下载」的老路
-      if (size > MERGED_NATIVE_MAX && window.JxVideoSave?.large?.('/api/yt1080-file?id='+encodeURIComponent(jobId),mergedName(filename,'video/mp4'))) {resetMergeBtn();return;}
+      // Once handed off, release the card and cancel the 45-second probe timer.
+      if (size > MERGED_NATIVE_MAX && window.JxVideoSave?.large?.(href, mergedName(filename, 'video/mp4'))) {
+        endMergeTask(task);
+        report('合并完成，文件约 ' + fmtMB(size) + '，请在弹窗中选择保存位置。');
+        return;
+      }
       if (!size || size > MERGED_NATIVE_MAX) return downloadMergedInPage(jobId, filename, report);
       // 保留原来的暂停、重试和文件校验。组件不可用时仍能用原生链接下载。
       if (window.JxVideoSave) return downloadMergedInPage(jobId, filename, report);
       var name = mergedName(filename, ct);
       var a = document.createElement('a');
       a.href = href; a.download = name; a.rel = 'noopener';
-      window.JxVideoSave?.report?.('native');
       document.body.appendChild(a); a.click();
       setTimeout(function(){ document.body.removeChild(a); }, 2000);
       endMergeTask(task);
@@ -1472,7 +1508,12 @@ var deviceId = (function(){
     status('已提交，服务器正在解析 ' + label + '…请不要关闭页面，约几分钟。', true);
     if (!ownsMerge(task)) return;
     // POST 可能已经消费一次性令牌。即使切换了媒体，也先结算验证，再判断是否能更新界面。
-    fetch('/api/yt1080-start?url=' + encodeURIComponent(ytUrl) + '&quality=' + encodeURIComponent(quality) + '&mode=' + encodeURIComponent(mode), { method: 'POST', headers: hq ? { 'X-Turnstile-Token': hq } : {} })
+    task.timeout = setTimeout(function(){
+      if (!ownsMerge(task)) return;
+      if (hq) { resetParseTs(hq); hq = ''; }
+      status('提交超时，服务器可能已收到合并任务，请稍后再试。');
+    }, 30000);
+    fetch('/api/yt1080-start?url=' + encodeURIComponent(ytUrl) + '&quality=' + encodeURIComponent(quality) + '&mode=' + encodeURIComponent(mode), { method: 'POST', signal: task.controller.signal, headers: hq ? { 'X-Turnstile-Token': hq } : {} })
       .then(function(r){ return r.text().then(function(t){
         var j;
         try { j = JSON.parse(t); }
@@ -1484,6 +1525,7 @@ var deviceId = (function(){
         var rejected = humanDone(hq, j, res.used, !ownsMerge(task));
         hq = '';
         if (!ownsMerge(task)) return;
+        clearTimeout(task.timeout); task.timeout = null;
         if (rejected) { status(humanMsg(j)); return; }
         if(!j.ok || res.status >= 400 || !j.job_id){
           if (j.code === 'QUEUE_FULL' || j.code === 'MERGE_RATE_LIMIT') {
@@ -1509,7 +1551,11 @@ var deviceId = (function(){
           }
           if (checking) return;
           checking = true;
-          fetch('/api/yt1080-status?id=' + encodeURIComponent(jobId), {signal:task.controller.signal})
+          var statusController = new AbortController();
+          function abortStatus(){ statusController.abort(); }
+          task.controller.signal.addEventListener('abort', abortStatus, {once:true});
+          task.pollTimeout = setTimeout(abortStatus, 15000);
+          fetch('/api/yt1080-status?id=' + encodeURIComponent(jobId), {signal:statusController.signal})
             .then(function(r){ return r.text().then(function(t){
               var result = JSON.parse(t);
               if (r.status >= 400 && result.ok) return {ok:false, error:'HTTP ' + r.status};
@@ -1539,7 +1585,11 @@ var deviceId = (function(){
             })
             .catch(function(){
               status('合并中…已等 ' + fmtElapsed(elapsed) + '（刚才查询断了一下，继续等）。', true);
-            }).finally(function(){ checking = false; });
+            }).finally(function(){
+              checking = false;
+              clearTimeout(task.pollTimeout);
+              task.controller.signal.removeEventListener('abort', abortStatus);
+            });
         }, 10000);
       })
       .catch(function(e){
@@ -1658,172 +1708,7 @@ const quotaSync = (() => {
 
 
 
-<script>
-/* 服务器状态卡片：默认折叠；状态每 5 秒刷新一次（延迟测量 30 秒一次），页面在后台时暂停 */
-(function(){
-  var $ = function(id){ return document.getElementById(id); };
-  if (!$('srvCard')) return;
-  var timer = null, busy = false;
-  function now(){ return (window.performance && performance.now) ? performance.now() : Date.now(); }
-  function isNum(v){ return typeof v === 'number' && isFinite(v); }
-  function setText(id, s){ var el = $(id); if (el) el.textContent = s; }
-  function show(id, on){ var el = $(id); if (el) el.style.display = on ? '' : 'none'; }
-  function gb(b){ return (b / 1073741824).toFixed(b >= 10737418240 ? 0 : 1); }
-  function bar(id, pct){ var el = $(id); if (!el) return; el.style.width = isNum(pct) ? Math.max(0, Math.min(100, pct)) + '%' : '0'; var cell = el.closest ? el.closest('.srv-cell') : null; if (cell && cell.setAttribute) cell.setAttribute('data-level', !isNum(pct) ? 'na' : pct >= 85 ? 'high' : pct >= 70 ? 'mid' : 'ok'); }
-  function pctText(p){ return isNum(p) ? (Math.round(p) + '%') : '-'; }
-  function ms(id, v){
-    var t = isNum(v) ? Math.round(v) + 'ms' : '-';
-    var lv = !isNum(v) ? 'na' : v < 150 ? 'ok' : v < 400 ? 'mid' : 'high';
-    setText(id, t); setText(id + '2', t);
-    var a = $(id), b = $(id + '2');
-    if (a) a.setAttribute('data-level', lv);
-    if (b && b.parentNode) b.parentNode.setAttribute('data-level', lv);
-  }
-  function getJson(url){
-    return fetch(url, { cache: 'no-store', credentials: 'same-origin' }).then(function(r){
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.json();
-    });
-  }
-  // 中位数（偶数个取中间两个的平均）
-  function median(a){
-    if (!a.length) return null;
-    a = a.slice().sort(function(x, y){ return x - y; });
-    var h = Math.floor(a.length / 2);
-    return a.length % 2 ? a[h] : (a[h - 1] + a[h]) / 2;
-  }
-  // 你→本站：连测 3 次 /api/ping，取成功那几次的中位数；全失败才是 "-"
-  function measurePing(){
-    var times = [];
-    function once(){
-      var t0 = now();
-      return getJson('/api/ping?_=' + Date.now() + Math.random()).then(function(){ times.push(now() - t0); }, function(){});
-    }
-    return once().then(once).then(once).then(function(){ return median(times); });
-  }
-  // 状态：cls 为圆点颜色（on 绿 / warn 橙 / na 灰 / off 红），text 为折叠行文字
-  function setState(cls, text){
-    var dot = $('srvDot'); if (dot) dot.className = 'srv-dot' + (cls ? ' ' + cls : '');
-    var st = $('srvOnline'); if (st) { st.textContent = text; st.className = 'srv-state' + (cls === 'warn' ? ' warn' : ''); }
-    var line = $('srvLine'); if (line) line.className = 'srv-line' + (cls === 'warn' || cls === 'na' ? ' long' : '');
-    fit();
-  }
-  // 折叠行放不下时逐级隐藏延迟，保证「在线 · …」状态文字完整显示
-  function fit(){
-    var line = $('srvLine'), st = $('srvOnline');
-    if (!line || !st || !line.classList || typeof st.scrollWidth !== 'number') return;
-    line.classList.remove('fit1', 'fit2');
-    function cut(){ return st.scrollWidth > st.clientWidth + 1; }
-    if (cut()) { line.classList.add('fit1'); if (cut()) line.classList.add('fit2'); }
-  }
-  if (window.addEventListener) window.addEventListener('resize', fit);
-  function clearStats(){
-    setText('srvMem', '-'); setText('srvCpu', '-'); setText('srvDisk', '-');
-    bar('srvMemBar', null); bar('srvCpuBar', null); bar('srvDiskBar', null);
-    setText('srvRun', '-'); setText('srvQueue', '-');
-  }
-  function note(text){
-    show('srvBars', !text); show('srvJobs', false); show('srvNote', !!text); setText('srvNote', text || '');
-  }
-  function checkedAt(value){
-    var time = isNum(value) ? new Date(value) : null;
-    var valid = time && isNum(time.getTime());
-    show('srvChecked', valid);
-    setText('srvChecked', valid ? '最近检测（本地时间） ' + time.toLocaleTimeString('zh-CN', { hour12: false }) : '');
-  }
-  function statusUnavailable(){
-    setState('na', '状态未知'); ms('srvLat', null); clearStats();
-    note('暂时无法获取服务器状态'); checkedAt(null);
-  }
-  function render(s){
-    if (!s || s.ok !== true || typeof s.online !== 'boolean') { statusUnavailable(); return; }
-    checkedAt(s.checkedAt);
-    if (!s.online) {
-      if (s.error === '未配置合并服务') setState('na', '合并服务未配置');
-      else setState('off', '离线');
-      ms('srvLat', null); clearStats(); note(s.error || '服务器暂时不可达');
-      return;
-    }
-    ms('srvLat', s.latencyMs);
-    if (s.authFailed) { setState('warn', '在线 · 状态鉴权失败'); clearStats(); note('服务器在线，但状态接口口令不匹配'); return; }
-    if (s.degraded) { setState('warn', '在线 · 异常'); clearStats(); note(s.error || '服务器在线，但状态接口出错'); return; }
-    if (s.statusSupported === false) { setState('na', '在线 · 无详情'); clearStats(); note('服务器暂未提供详细状态'); return; }
-    var m = s.mem || {}, c = s.cpu || {}, d = s.disk || {}, j = s.jobs || {};
-    var highLoad = (isNum(c.percent) && c.percent >= 85) ||
-                   (isNum(m.percent) && m.percent >= 85) ||
-                   (isNum(d.percent) && d.percent >= 90);
-    if (highLoad) setState('warn', '在线 · 高负载');
-    else if (isNum(j.queued) && j.queued > 0) setState('warn', '在线 · 排队中');
-    else if ([c.percent, m.percent, d.percent, j.queued].every(isNum)) setState('on', '在线 · 正常');
-    else setState('na', '在线 · 数据不全');
-    note('');
-    bar('srvMemBar', m.percent); bar('srvCpuBar', c.percent); bar('srvDiskBar', d.percent);
-    $('srvMem').innerHTML = isNum(m.percent) ? '<b>' + pctText(m.percent) + '</b>' + (isNum(m.used) && isNum(m.total) ? gb(m.used) + '/' + gb(m.total) + ' GB' : '') : '-';
-    $('srvCpu').innerHTML = isNum(c.percent) ? '<b>' + pctText(c.percent) + '</b>' + (isNum(c.load1) && isNum(c.cores) ? c.load1.toFixed(2) + '/' + c.cores + '核' : '') : '-';
-    $('srvDisk').innerHTML = isNum(d.percent) ? '<b>' + pctText(d.percent) + '</b>' + (isNum(d.used) && isNum(d.total) ? gb(d.used) + '/' + gb(d.total) + ' GB' : '') : '-';
-    setText('srvRun', isNum(j.running) ? String(j.running) : '-');
-    setText('srvQueue', isNum(j.queued) ? String(j.queued) : '-');
-    show('srvJobs', isNum(j.running) || isNum(j.queued));
-  }
-  // 折叠 / 展开（每次进页面默认折叠，不记忆）
-  var toggle = $('srvToggle');
-  if (toggle) toggle.onclick = function(){
-    var open = $('srvDetail').style.display === 'none';
-    show('srvDetail', open);
-    toggle.textContent = open ? '收起' : '详情';
-    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    var card = $('srvCard'); if (card && card.classList) card.classList.toggle('is-open', open);
-  };
-  var lastPingAt = 0;
-  function refresh(){
-    if (busy || document.hidden) return;
-    busy = true;
-    // 状态每 5 秒刷新；你→本站的延迟测量（3 次 ping）每 30 秒才做一次，控制请求量
-    var p1 = Promise.resolve();
-    if (!lastPingAt || Date.now() - lastPingAt >= 30000) {
-      lastPingAt = Date.now();
-      p1 = measurePing().then(function(v){ ms('srvPing', v); }, function(){ ms('srvPing', null); });
-    }
-    var p2 = getJson('/api/server-status').then(render, statusUnavailable);
-    Promise.all([p1, p2]).then(function(){ busy = false; fit(); }, function(){ busy = false; fit(); });
-  }
-  function start(){ if (!timer) timer = setInterval(refresh, 5000); }
-  function stop(){ if (timer) { clearInterval(timer); timer = null; } }
-  document.addEventListener('visibilitychange', function(){
-    if (document.hidden) stop(); else { refresh(); start(); }
-  });
-  refresh(); start();
-})();
-
-// 合并队列徽章：初始「正在获取…」，每 5 秒拉一次 /api/queue，页签隐藏时暂停。失败显示「队列状态未知」。
-(function(){
-  var el = document.getElementById('queueBadge');
-  if (!el) return;
-  var timer = null, busy = false;
-  function unknown(){
-    el.textContent = '队列状态未知';
-    el.classList.add('is-unknown');
-  }
-  function render(j){
-    if (!j || !j.ok || typeof j.running !== 'number' || typeof j.queued !== 'number') { unknown(); return; }
-    var maxc = typeof j.max_concurrent === 'number' && j.max_concurrent > 0 ? j.max_concurrent : 3;
-    el.textContent = '当前处理中 ' + j.running + '/' + maxc + ' · 排队 ' + j.queued;
-    el.classList.remove('is-unknown');
-  }
-  function refresh(){
-    if (busy || document.hidden) return;
-    busy = true;
-    fetch('/api/queue', { cache: 'no-store' }).then(function(r){ return r.json(); }).then(render, unknown).then(function(){ busy = false; }, function(){ busy = false; });
-  }
-  function start(){ if (!timer) timer = setInterval(refresh, 5000); }
-  function stop(){ if (timer) { clearInterval(timer); timer = null; } }
-  document.addEventListener('visibilitychange', function(){
-    if (document.hidden) stop(); else { refresh(); start(); }
-  });
-  refresh(); start();
-})();
-</script>
-<script src="/ytmerge.js?v=6"></script>
+<script defer src="/server-status.js?v=1"></script>
 <script>
 /* ===== 历史解析（localStorage，各站独立 key；只存 原链接/标题/封面/时间） ===== */
 (function(){
@@ -1969,9 +1854,8 @@ window.showOriginalWork = function (source, data) {
   var C = JiexiHistoryCore;
   var ls = null; try { ls = C.probe(window.localStorage); } catch (e) { ls = null; }
   var list = C.load(ls, CFG.key);
-  if (CFG.migrate) { try { var mg = CFG.migrate(ls, list); if (mg) { list = mg; C.save(ls, CFG.key, list); } } catch (e) {} }
   var root = document.getElementById('jxHist');
-  if (!root) { window.JiexiHistory = { add: function(){}, list: function(){ return list.slice(); } }; return; }
+  if (!root) { window.JiexiHistory = { add: function(){} }; return; }
   var $j = function(id){ return document.getElementById(id); };
   var toggle = $j('jxhToggle'), body = $j('jxhBody'), ul = $j('jxhList'), empty = $j('jxhEmpty'), clearBtn = $j('jxhClear'), msg = $j('jxhMsg');
   var OPEN_KEY = CFG.key + '_open';
@@ -2041,42 +1925,9 @@ window.showOriginalWork = function (source, data) {
   window.JiexiHistory = {
     add: function(entry){
       try { list = C.add(list, entry || {}, Date.now()); persist(); render(); } catch (e) {}
-    },
-    list: function(){ return list.slice(); }
+    }
   };
   render(); setOpen(open);
-})();
-</script>
-<script>
-/* press-anim-v2：按下立刻缩、至少保持 90ms 让快点也看得见，松开弹簧回弹 + 从手指位置扩散的光圈 */
-(function(){
-  var b = document.getElementById('parseBtn'); if(!b) return;
-  var downAt = 0, pressed = false, relTimer = null;
-  function press(e){
-    if(b.disabled) return;
-    pressed = true; downAt = Date.now(); clearTimeout(relTimer);
-    b.classList.remove('is-release'); b.classList.add('is-pressed');
-    var r = b.getBoundingClientRect();
-    var x = (e && e.clientX != null ? e.clientX : r.left + r.width / 2) - r.left;
-    var y = (e && e.clientY != null ? e.clientY : r.top + r.height / 2) - r.top;
-    var d = Math.max(r.width, r.height) * 2.2;
-    var rp = document.createElement('span'); rp.className = 'press-ripple';
-    rp.style.cssText = 'left:' + x + 'px;top:' + y + 'px;width:' + d + 'px;height:' + d + 'px';
-    b.insertBefore(rp, b.firstChild);
-    setTimeout(function(){ if(rp.parentNode) rp.parentNode.removeChild(rp); }, 650);
-  }
-  function release(){
-    if(!pressed) return; pressed = false;
-    var wait = Math.max(0, 90 - (Date.now() - downAt));
-    relTimer = setTimeout(function(){ b.classList.remove('is-pressed'); void b.offsetWidth; b.classList.add('is-release'); }, wait);
-  }
-  b.addEventListener('pointerdown', press);
-  b.addEventListener('pointerup', release);
-  b.addEventListener('pointercancel', release);
-  b.addEventListener('pointerleave', release);
-  b.addEventListener('animationend', function(e){ if(e.animationName === 'pressSpringV2') b.classList.remove('is-release'); });
-  b.addEventListener('keydown', function(e){ if((e.key === 'Enter' || e.key === ' ') && !e.repeat) press(); });
-  b.addEventListener('keyup', function(e){ if(e.key === 'Enter' || e.key === ' ') release(); });
 })();
 </script>
 <script id="alljiexi-prefill">
@@ -2099,6 +1950,6 @@ window.showOriginalWork = function (source, data) {
 })();
 </script>
 
-<script defer src="/pet-chat.js?v=pet3" data-site="youtube" data-input="urlInput"></script>
+<script defer src="/pet-chat.js?v=pet4" data-site="youtube" data-input="urlInput"></script>
 </body>
 </html>

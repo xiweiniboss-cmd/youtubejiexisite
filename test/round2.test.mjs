@@ -91,12 +91,12 @@ async function sessionCookie(env) {
   return cookie.split(';')[0];
 }
 
-test('retired feedback routes always fall through to ASSETS', async () => {
+test('retired feedback and experimental direct routes always fall through to ASSETS', async () => {
   const env = { ...adminEnv(), TURNSTILE_DISABLED: '1',
     ASSETS: { fetch: async () => new Response('mock asset miss', { status: 404 }) } };
   const cookie = await sessionCookie(env);
   const key = env.FEEDBACK_ADMIN_KEY;
-  for (const path of ['/api/feedback', '/api/feedback/list', '/api/fb-file/fb%2Fa%2F1.jpg', '/admin']) {
+  for (const path of ['/api/yt-direct', '/api/feedback', '/api/feedback/list', '/api/fb-file/fb%2Fa%2F1.jpg', '/admin']) {
     for (const [suffix, headers, body] of [
       ['', {}], ['', { Authorization: 'Bearer ' + key }], ['?key=' + key, {}],
       ['', { Cookie: cookie }], ['', { 'Content-Type': 'application/json', Origin: origin }, JSON.stringify({ key })]
