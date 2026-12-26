@@ -77,7 +77,6 @@
 :is([data-skin="closure"],[data-skin="dark"]) :is(.link,footer a,.cl-prompt-name) {
   color: var(--jx-accent-text);
 }
-:is([data-skin="closure"],[data-skin="dark"]) :is(#errorMsg,#mediaStatus) { color: var(--jx-negative); }
 :is([data-skin="closure"],[data-skin="dark"]) .jx-still {
   background: linear-gradient(145deg,var(--jx-still-from),var(--jx-still-to));
   box-shadow: none;

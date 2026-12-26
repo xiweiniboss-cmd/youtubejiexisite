@@ -354,7 +354,7 @@ function adminClearCookie() {
 async function adminReadJson(request, maxBytes) {
   const declared = Number(request.headers.get('content-length') || 0);
   if (Number.isFinite(declared) && declared > maxBytes) return { ok: false, status: 413, error: '请求内容过大' };
-  let raw = '';
+  let raw;
   try {
     if (request.body && typeof request.body.getReader === 'function') {
       const reader = request.body.getReader();
@@ -854,15 +854,10 @@ async function redfoxPost(path, { apiKey, guardedFetch }, body) {
     } catch {
       throw new Error('RedFoxHub 返回了非 JSON 数据（HTTP ' + resp.status + '）');
     }
-    if (resp.status === 401)
-      throw new Error('RedFoxHub API Key 无效，请检查环境变量 REDFOX_API_KEY 是否正确');
-    if (resp.status === 429) throw new Error('请求太频繁，请稍后重试');
     const code = j.code;
     const msg = String(j.msg || j.message || '');
     // 成功码以 2 开头（如 200、2000），其余为错误
     if (code !== undefined && code !== null && !String(code).startsWith('2')) {
-      if (code === 401 || code === 4001 || code === 3106 || code === 3107)
-        throw new Error('RedFoxHub 鉴权失败：' + (msg || '请检查 REDFOX_API_KEY'));
       if (/余额|balance|insufficient|欠费/i.test(msg))
         throw new Error('RedFoxHub 余额不足，请前往 redfox.hk 控制台充值后再试');
       throw new Error('RedFoxHub：' + (msg || 'code=' + code));
@@ -1090,7 +1085,7 @@ function ytdlFilename(raw) {
 }
 
 function isAllowedMediaUrl(mediaUrl) {
-  let target = null;
+  let target;
   try { target = new URL(mediaUrl); } catch { return false; }
   const allowed = /(^|\.)googlevideo\.com$|(^|\.)youtube\.com$|(^|\.)youtu\.be$|(^|\.)ytimg\.com$/i;
   return secureUrl(target) && allowed.test(target.hostname);
@@ -1208,11 +1203,11 @@ async function proxyResolvedYtDl(request, env, vid, itag, clientKey, filename, f
   let lastStatus = 0;
   for (const step of plan) {
     if (fetches >= 3 || lifetime.signal.aborted) break;
-    let hit = null;
+    let hit;
     try { hit = await ytdlResolveHit(vid, itag, step, auth, lifetime); } catch { hit = null; }
     if (!hit || lifetime.signal.aborted) continue;
     fetches++;
-    let resp = null;
+    let resp;
     try {
       resp = await ytdlReadMedia(request, hit.url, hit.ua, hit.cookie, lifetime.signal);
     } catch (e) {
@@ -1226,7 +1221,7 @@ async function proxyResolvedYtDl(request, env, vid, itag, clientKey, filename, f
     if (fallbackOk) break;
   }
   if (fallbackOk && !lifetime.signal.aborted) {
-    let resp = null;
+    let resp;
     try {
       resp = await ytdlReadMedia(request, fallbackUrl, YT_UA[clientKey] || UA_PC, '', lifetime.signal);
     } catch (e) {
@@ -3269,12 +3264,12 @@ function plCleanUrl(text) {
   return m ? plCleanOne(m[0]) : '';
 }
 // 失败原因里出现的链接也去掉令牌（上游报错经常把请求地址连同令牌一起带出来）
-function plScrub(text, max) {
+function plScrub(text) {
   const s = String(text == null ? '' : text).replace(PL_URL_RE, (m) => {
     const tail = (m.match(/[),.;!?\]}>»」』】，。；：？！）、]+$/) || [''])[0];
     return (plCleanOne(m) || '[链接]') + tail;
   });
-  return s.replace(/\s+/g, ' ').trim().slice(0, max || 160);
+  return s.replace(/\s+/g, ' ').trim().slice(0, 160);
 }
 async function plInput(request) {
   const u = new URL(request.url);
@@ -3292,7 +3287,7 @@ function plFlag(v) {
 }
 function plIsPreview(request, env) {
   if (env && plFlag(env.PARSE_ON_PREVIEW)) return false;
-  let h = '';
+  let h;
   try { h = new URL(request.url).hostname.toLowerCase(); } catch { return false; }
   return /\.pages\.dev$/.test(h) && h.split('.').length > 3;
 }
@@ -3389,7 +3384,7 @@ function createParseLog(site, opts) {
   }
   const blockedResponse = () => plJson({ ok: false, code: -1, error: PL_BLOCK_MSG, msg: PL_BLOCK_MSG }, 403);
   async function check(request, env, ctx) {
-    let hit = '';
+    let hit;
     try { hit = await blockedBy(env, ctx, plIp(request), plDevice(request), plFp(request)); } catch { hit = ''; }
     return hit;
   }
@@ -3449,7 +3444,7 @@ function createParseLog(site, opts) {
     } catch {}
     return resp;
   }
-  return { wrap, guard, isBlocked, write, _cache: cache };
+  return { wrap, guard, isBlocked };
 }
 // ==== parse-log v3 END ====
 // 只记有效链接：和 handleParse 开头的本地校验同一套判断（空 / 不是本站链接 → 站点自己 400，不记）
@@ -3653,8 +3648,8 @@ function createLiveChat(site, opts = {}) {
     let cache = blockCaches.get(db);
     if (!cache) blockCaches.set(db, cache = new Map());
     const key = JSON.stringify([ip,dev,f]);
-    const hit = cache.get(key);
-    if (!sending && hit && hit.until > now()) return hit.blocked;
+    // Sends always query D1. Keep only the last known decision for read failures.
+    const lastKnown = cache.get(key);
     let timer;
     try {
       const query = db.prepare('SELECT 1 AS hit FROM blocklist WHERE ' + conditions.join(' OR ') + ' LIMIT 1').bind(...values).first();
@@ -3663,10 +3658,10 @@ function createLiveChat(site, opts = {}) {
       })]);
       const blocked = !!row?.hit;
       if (cache.size >= 1024) cache.delete(cache.keys().next().value);
-      cache.set(key, {blocked,until:now()+60000});
+      cache.set(key, blocked);
       return blocked;
     } catch {
-      return hit?.blocked || false;
+      return lastKnown ?? false;
     } finally { clearTimeout(timer); }
   }
 
@@ -3860,7 +3855,7 @@ function createLiveChat(site, opts = {}) {
     }
 
     const ownOrigin = new URL(request.url).origin;
-    let sid = '', token = request.headers.get('X-Chat-Token') || '', body = '', page = '', deviceId = '', file = null;
+    let sid, token = request.headers.get('X-Chat-Token') || '', body, page, deviceId, file = null;
     let tsToken = request.headers.get('X-Turnstile-Token') || '';
     if (isMultipart) {
       let form;
@@ -3974,7 +3969,7 @@ function createLiveChat(site, opts = {}) {
       }
     }
 
-    let msgId = 0;
+    let msgId;
     try {
       const insert = db.prepare(
         "INSERT INTO chat_messages (session_id, sender, body, att_key, att_type, att_name, att_size, created_at) VALUES (?, 'user', ?, ?, ?, ?, ?, ?) RETURNING id"
