@@ -92,7 +92,7 @@ const RL_TIMEOUT_MS = 2000;
 function rlDate(now = Date.now()) {
   return new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
 }
-function rlWithTimeout(p, ms) {
+function withTimeout(p, ms) {
   let t;
   return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error('timeout')), ms); })]).finally(() => clearTimeout(t));
 }
@@ -118,7 +118,7 @@ async function rateTake(env, site, rawIp, limit = RL_DAILY_LIMIT, cooldownSecs =
   const db = env && env.PARSE_DB;
   if (db && typeof db.prepare === 'function') {
     try {
-      const got = await rlWithTimeout(db.prepare(
+      const got = await withTimeout(db.prepare(
         'INSERT INTO rate_counter (k, n, last, exp) SELECT ?, ?, ?, ? WHERE ' +
         '(? <= 0 OR NOT EXISTS (SELECT 1 FROM rate_counter WHERE k >= ? AND k < ? AND last > ?)) ' +
         'ON CONFLICT(k) DO UPDATE SET n = n + excluded.n, last = excluded.last ' +
@@ -126,25 +126,13 @@ async function rateTake(env, site, rawIp, limit = RL_DAILY_LIMIT, cooldownSecs =
       ).bind(k, increment, now, now + 2 * 86400000, cooldownSecs, prefix, upper, now - cooldownSecs * 1000, now - cooldownSecs * 1000, limit).first(), RL_TIMEOUT_MS);
       if (got) return { ok: true, key: k };
       // Explain rejection using the newest admission across days, but only today's count.
-      const cur = await rlWithTimeout(db.prepare(
+      const cur = await withTimeout(db.prepare(
         'SELECT (SELECT n FROM rate_counter WHERE k = ?) AS n, MAX(last) AS last FROM rate_counter WHERE k >= ? AND k < ?'
       ).bind(k, prefix, upper).first(), RL_TIMEOUT_MS);
       return rlDeny(now, Number(cur && cur.last) || 0, Number(cur && cur.n) || 0, limit, cooldownSecs) || { ok: false, status: 429, retryAfter: 1, msg: '解析太频繁，请稍后再试' };
     } catch (e) { return RL_BUSY; } // D1 挂了 / 超时：拒绝，不退回 KV
   }
   return RL_BUSY; // Missing D1 is a configuration failure, including public previews.
-}
-async function rateUsed(env, site, rawIp) {
-  const ip = ipLimitKey(rawIp);
-  if (!ip) return null;
-  const db = env && env.PARSE_DB;
-  if (db && typeof db.prepare === 'function') {
-    try {
-      const cur = await rlWithTimeout(db.prepare('SELECT n FROM rate_counter WHERE k = ?').bind(site + ':' + ip + ':' + rlDate()).first(), RL_TIMEOUT_MS);
-      return Number(cur && cur.n) || 0;
-    } catch {}
-  }
-  return null; // Unknown quota must not look like a fresh allowance.
 }
 // Automatic HD lookups redeem a 10-minute, IP + video bound ticket once.
 // In production D1 settles the successful parse and its ticket atomically.
@@ -174,7 +162,7 @@ async function ytTicketUse(env, rawIp, vid) {
   const db = env && env.PARSE_DB;
   if (!ip || !vid || !db || typeof db.prepare !== 'function') throw new Error('ticket storage unavailable');
   try {
-    const got = await rlWithTimeout(db.prepare(
+    const got = await withTimeout(db.prepare(
       'UPDATE rate_counter SET n = n + 1, last = ? WHERE k = ? AND n < ? AND exp > ? RETURNING n'
     ).bind(Date.now(), ytTicketKey(ip, vid), 1, Date.now()).first(), RL_TIMEOUT_MS);
     return !!got;
@@ -1115,24 +1103,56 @@ function ytdlFail(status, opts = {}) {
   return json({ ok: false, error: '下载失败（HTTP ' + code + '）' }, 502);
 }
 
-function ytdlMediaResponse(resp, filename) {
+// BEGIN shared/backend/media-range.js
+// A decompressed 206 or an unrelated slice cannot be appended to a local file.
+// Accept a shorter prefix of the requested interval (some CDNs cap each part).
+function validMediaPart(response, request) {
+  const headers = response.headers;
+  if ((headers.get('Content-Encoding') || 'identity').toLowerCase() !== 'identity') return false;
+  const actual = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(headers.get('Content-Range') || '');
+  const wanted = /^bytes=(\d*)-(\d*)$/i.exec(request.headers.get('Range') || '');
+  if (!actual || !wanted || !(wanted[1] || wanted[2])) return false;
+  const start = Number(actual[1]), end = Number(actual[2]);
+  const total = actual[3] === '*' ? null : Number(actual[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end) return false;
+  if (total !== null && (!Number.isSafeInteger(total) || end >= total)) return false;
+  const length = headers.get('Content-Length');
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) !== end - start + 1)) return false;
+  if (wanted[1]) return start === Number(wanted[1]) && (!wanted[2] || end <= Number(wanted[2]));
+  return total !== null && start === Math.max(0, total - Number(wanted[2])) && end === total - 1;
+}
+// END shared/backend/media-range.js
+
+function ytdlMediaResponse(resp, filename, request) {
+  if (resp.status === 416) {
+    resp.body?.cancel().catch(() => {});
+    const headers = new Headers({ 'Cache-Control': 'no-store' });
+    const range = resp.headers.get('Content-Range');
+    if (/^bytes \*\/\d+$/i.test(range || '')) headers.set('Content-Range', range);
+    return new Response(null, { status: 416, headers });
+  }
+  if (![200, 206].includes(resp.status) || (resp.status === 206 && !validMediaPart(resp, request))) {
+    resp.body?.cancel().catch(() => {});
+    return json({ ok:false, error:'下载分段无效，请重新下载' }, 502);
+  }
   const h = new Headers();
   h.set('Content-Type', resp.headers.get('content-type') || 'application/octet-stream');
-  const len = resp.headers.get('content-length');
-  if (len) h.set('Content-Length', len);
-  const cr = resp.headers.get('content-range');
-  if (cr) h.set('Content-Range', cr);
-  h.set('Accept-Ranges', 'bytes');
-  for (const k of ['ETag', 'Last-Modified']) { const v=resp.headers.get(k); if(v) h.set(k,v); }
+  if ((resp.headers.get('content-encoding') || 'identity').toLowerCase() === 'identity') {
+    for (const key of ['Content-Length', 'ETag', 'Last-Modified']) {
+      if (resp.headers.has(key)) h.set(key, resp.headers.get(key));
+    }
+    h.set('Accept-Ranges', 'bytes');
+  }
+  if (resp.status === 206) h.set('Content-Range', resp.headers.get('content-range'));
   h.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, ETag, Last-Modified');
   const ascii = filename.replace(/[^\x20-\x7e]/g, '_');
   h.set('Content-Disposition', 'attachment; filename="' + ascii + '"; filename*=UTF-8\'\'' + rfc5987(filename));
   h.set('Cache-Control', 'no-store');
-  return new Response(resp.body, { status: resp.status === 206 ? 206 : 200, headers: h });
+  return new Response(resp.body, { status: resp.status, headers: h });
 }
 
 function ytdlUpstreamHeaders(request, ua, extra) {
-  const upHeaders = { 'User-Agent': ua || UA_PC, Accept: '*/*' };
+  const upHeaders = { 'User-Agent': ua || UA_PC, Accept: '*/*', 'Accept-Encoding': 'identity' };
   // 登录态客户端（WEB / MWEB / TVHTML5）签发的流，媒体请求也要带同一份 Cookie。
   if (extra?.cookie) {
     upHeaders.Cookie = extra.cookie;
@@ -1140,9 +1160,9 @@ function ytdlUpstreamHeaders(request, ua, extra) {
     upHeaders.Origin = 'https://www.youtube.com';
   }
   const range = request.headers.get('Range');
-  if (range && /^bytes=\d+-\d*$/.test(range)) upHeaders.Range = range;
+  if (range && /^bytes=(?:\d+-\d*|-\d+)$/.test(range)) upHeaders.Range = range;
   const ifRange = request.headers.get('If-Range');
-  if (ifRange && ifRange.length <= 512) upHeaders['If-Range'] = ifRange;
+  if (upHeaders.Range && ifRange && ifRange.length <= 512) upHeaders['If-Range'] = ifRange;
   return upHeaders;
 }
 
@@ -1214,7 +1234,7 @@ async function proxyResolvedYtDl(request, env, vid, itag, clientKey, filename, f
       if (!fallbackOk) throw e;
       break;
     }
-    if (resp.ok && resp.body) return ytdlMediaResponse(resp, filename);
+    if (resp.status === 416 || (resp.ok && resp.body)) return ytdlMediaResponse(resp, filename, request);
     lastStatus = resp.status || 0;
     try { if (resp.body) await resp.body.cancel(); } catch { /* 换下一条直链 */ }
     if (!fallbackOk && lastStatus !== 401 && lastStatus !== 403 && lastStatus !== 410) return ytdlFail(lastStatus);
@@ -1228,7 +1248,7 @@ async function proxyResolvedYtDl(request, env, vid, itag, clientKey, filename, f
       if (!lastStatus) return json({ ok: false, error: '下载失败：' + (e.message || '网络错误') }, 502);
       return ytdlFail(lastStatus, { both: true });
     }
-    if (resp.ok && resp.body) return ytdlMediaResponse(resp, filename);
+    if (resp.status === 416 || (resp.ok && resp.body)) return ytdlMediaResponse(resp, filename, request);
     lastStatus = resp.status || lastStatus;
     try { if (resp.body) await resp.body.cancel(); } catch { /* 两条都失败 */ }
     return ytdlFail(lastStatus, { both: true });
@@ -1239,14 +1259,14 @@ async function proxyResolvedYtDl(request, env, vid, itag, clientKey, filename, f
 // Each statement returns a row on admission, none when denied. Batch D1
 // calls together, never retry a failed batch as independent writes.
 async function d1Returning(db, statements) {
-  if (statements.length === 1) return [await rlWithTimeout(statements[0].first(), RL_TIMEOUT_MS)];
+  if (statements.length === 1) return [await withTimeout(statements[0].first(), RL_TIMEOUT_MS)];
   if (typeof db.batch !== 'function') {
     // Lightweight SQLite bindings used outside Pages.
     const rows = [];
-    for (const statement of statements) rows.push(await rlWithTimeout(statement.first(), RL_TIMEOUT_MS));
+    for (const statement of statements) rows.push(await withTimeout(statement.first(), RL_TIMEOUT_MS));
     return rows;
   }
-  const results = await rlWithTimeout(db.batch(statements), RL_TIMEOUT_MS);
+  const results = await withTimeout(db.batch(statements), RL_TIMEOUT_MS);
   if (!Array.isArray(results) || results.length !== statements.length ||
       results.some(r => r?.success === false || !Array.isArray(r?.results))) throw new Error('D1 batch failed');
   return results.map(r => r.results[0]);
@@ -1281,17 +1301,17 @@ export async function ytdlReserve(request, env, identity) {
   let slotKey = '';
   const release = async () => {
     if (!slotKey) return;
-    try { await rlWithTimeout(db.prepare('DELETE FROM rate_counter WHERE k = ? AND n = ?').bind(slotKey, owner).run(), RL_TIMEOUT_MS); }
+    try { await withTimeout(db.prepare('DELETE FROM rate_counter WHERE k = ? AND n = ?').bind(slotKey, owner).run(), RL_TIMEOUT_MS); }
     catch { console.warn('[ytdl] lease release failed; bounded lease retained'); }
   };
   try {
-    const slot = await rlWithTimeout(claimLease(db, 'yds:' + ip + ':', YTDL_CONCURRENCY, owner, now, expiry).first(), RL_TIMEOUT_MS);
+    const slot = await withTimeout(claimLease(db, 'yds:' + ip + ':', YTDL_CONCURRENCY, owner, now, expiry).first(), RL_TIMEOUT_MS);
     slotKey = slot?.k;
     if (!slotKey) return { deny: json({ok:false,code:'DOWNLOAD_CONCURRENCY',error:'同时下载的分段过多，请稍后重试'},429) };
     const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity))), b => b.toString(16).padStart(2,'0')).join('');
     const prefix = 'ydt:' + ip + ':' + rlDate() + ':';
     const key = prefix + Math.floor(now / (2 * 3600000)) + ':' + hash;
-    const got = await rlWithTimeout(db.prepare(
+    const got = await withTimeout(db.prepare(
       'INSERT INTO rate_counter(k,n,last,exp) SELECT ?,1,?,? WHERE EXISTS(SELECT 1 FROM rate_counter WHERE k=?) OR (SELECT COUNT(*) FROM rate_counter WHERE k>=? AND k<?)<? ' +
       'ON CONFLICT(k) DO UPDATE SET n=n+1,last=excluded.last WHERE rate_counter.n<? RETURNING n'
     ).bind(key, now, now+2*86400000, key, prefix, prefix+'\uffff', YTDL_TASK_LIMIT, YTDL_REQUEST_LIMIT).first(), RL_TIMEOUT_MS);
@@ -1332,7 +1352,7 @@ async function handleYtDl(request, env) {
         headers: ytdlUpstreamHeaders(request, YT_UA[client] || UA_PC), signal,
       }, isAllowedMediaHost);
       if (!response) return json({ ok: false, error: '不支持的下载地址' }, 400);
-      if (response.ok && response.body) return ytdlMediaResponse(response, filename);
+      if (response.status === 416 || (response.ok && response.body)) return ytdlMediaResponse(response, filename, request);
       try { await response.body?.cancel(); } catch {}
       return ytdlFail(response.status);
     });
@@ -1623,14 +1643,39 @@ async function handleGeoStats(request, env) {
 // END shared/backend/admin-stats.js
 
 /* ================= 每日解析配额 ================= */
-async function handleParseQuota(request, env) {
-  const DAILY_LIMIT = RL_DAILY_LIMIT;
-  const used = await rateUsed(env, 'youtube', request.headers.get('cf-connecting-ip') || '');
-  if (used === null) return json({ok:false,error:RL_BUSY.msg},503);
-  return json(christmasUnlimited(rlDate())
-    ? { ok: true, unlimited: true, limit: null, used, remaining: null }
-    : { ok: true, limit: DAILY_LIMIT, used, remaining: Math.max(0, DAILY_LIMIT - used) });
+// BEGIN shared/backend/quota.js
+async function rateUsed(env, site, rawIp, day = rlDate()) {
+  const ip = ipLimitKey(rawIp);
+  if (!ip) return null;
+  const db = env && env.PARSE_DB;
+  if (db && typeof db.prepare === 'function') {
+    try {
+      const cur = await withTimeout(db.prepare('SELECT n FROM rate_counter WHERE k = ?').bind(site + ':' + ip + ':' + day).first(), RL_TIMEOUT_MS);
+      return Number(cur && cur.n) || 0;
+    } catch {}
+  }
+  return null; // Unknown quota must not look like a fresh allowance.
 }
+
+async function handleParseQuota(request, env, site) {
+  const ip = request.headers.get('cf-connecting-ip') || '';
+  let day = rlDate();
+  let used = await rateUsed(env, site, ip, day);
+  // A D1 read can straddle Beijing midnight. Do not pair yesterday's count
+  // with today's allowance, especially when the holiday ends.
+  const current = rlDate();
+  if (used !== null && day !== current) {
+    day = current;
+    used = await rateUsed(env, site, ip, day);
+  }
+  if (used === null) return json({ ok: false, error: RL_BUSY.msg }, 503);
+  const unlimited = christmasUnlimited(day);
+  const flags = site === 'kuaishou' ? { limited: !unlimited } : {};
+  return json(unlimited
+    ? { ok: true, ...flags, unlimited: true, limit: null, used, remaining: null }
+    : { ok: true, ...flags, limit: RL_DAILY_LIMIT, used, remaining: Math.max(0, RL_DAILY_LIMIT - used) });
+}
+// END shared/backend/quota.js
 
 /* ================= 1080P 直连 InnerTube（多客户端轮换，拿高清无声流 + 音频，给浏览器合并用） ================= */
 const YT_CLIENTS = [
@@ -2433,7 +2478,7 @@ export async function mergeRateReserve(request, env) {
   const hourStart=Math.floor(now/3600000)*3600000;
   const key=prefix+crypto.randomUUID();
   try {
-    const row=await rlWithTimeout(db.prepare(
+    const row=await withTimeout(db.prepare(
       'INSERT INTO rate_counter(k,n,last,exp) SELECT ?,1,?,? WHERE '+
       '(SELECT COUNT(*) FROM rate_counter WHERE k>=? AND k<? AND last>=?)<? AND '+
       '(SELECT COUNT(*) FROM rate_counter WHERE k>=? AND k<? AND last>=?)<? AND '+
@@ -2444,7 +2489,7 @@ export async function mergeRateReserve(request, env) {
     return {deny:null,settle:async(accepted)=>{
       if(settled)return; settled=true;
       if(accepted)return;
-      try{await rlWithTimeout(db.prepare('DELETE FROM rate_counter WHERE k=?').bind(key).run(),RL_TIMEOUT_MS);}
+      try{await withTimeout(db.prepare('DELETE FROM rate_counter WHERE k=?').bind(key).run(),RL_TIMEOUT_MS);}
       catch{console.warn('[merge] reservation refund failed; quota retained');}
     }};
   }catch{return busy();}
@@ -2520,7 +2565,7 @@ async function spendTogether(env, costs, exp) {
   }
   let got;
   try {
-    got = await rlWithTimeout(db.prepare(
+    got = await withTimeout(db.prepare(
       'WITH costs(k,amount,cap) AS (VALUES ' + costs.map(() => '(?,?,?)').join(',') + '), ' +
       'denied AS MATERIALIZED (SELECT 1 FROM costs c JOIN rate_counter r ON r.k=c.k WHERE r.n+c.amount>c.cap LIMIT 1) ' +
       'INSERT INTO rate_counter(k,n,last,exp) SELECT k,amount,?,? FROM costs WHERE NOT EXISTS(SELECT 1 FROM denied) ' +
@@ -2562,7 +2607,7 @@ export async function resourceLease(request, env, kind, perIp, globalMax, durati
     const active = keys.splice(0);
     try {
       const del = db.prepare('DELETE FROM rate_counter WHERE k IN (' + active.map(() => '?').join(',') + ') AND n=?');
-      await rlWithTimeout(del.bind(...active, owner).run(), RL_TIMEOUT_MS);
+      await withTimeout(del.bind(...active, owner).run(), RL_TIMEOUT_MS);
     } catch { /* Retain bounded lease on cleanup failure. */ }
   };
   try {
@@ -2666,14 +2711,14 @@ async function mergeProofKey(env,id,resp,total) {
 async function readMergeProof(env,key) {
   if(!key)return null;
   try {
-    const row=await rlWithTimeout(resourceDb(env).prepare('SELECT n,exp FROM rate_counter WHERE k=?').bind(key).first(),RL_TIMEOUT_MS);
+    const row=await withTimeout(resourceDb(env).prepare('SELECT n,exp FROM rate_counter WHERE k=?').bind(key).first(),RL_TIMEOUT_MS);
     if(row && row.exp>Date.now() && [1,2].includes(row.n))return row.n===2?{kind:'mp4'}:{kind:'unknown'};
   } catch { throw new ResourceError(503,RL_BUSY.msg); }
   return null;
 }
 async function saveMergeProof(env,key,sn) {
   if(!key || sn.ok===false)return;
-  try { await rlWithTimeout(resourceDb(env).prepare('INSERT INTO rate_counter(k,n,last,exp) VALUES(?,?,?,?) ON CONFLICT(k) DO UPDATE SET n=excluded.n,last=excluded.last,exp=excluded.exp').bind(key,sn.kind==='mp4'?2:1,Date.now(),Date.now()+300000).run(),RL_TIMEOUT_MS); }
+  try { await withTimeout(resourceDb(env).prepare('INSERT INTO rate_counter(k,n,last,exp) VALUES(?,?,?,?) ON CONFLICT(k) DO UPDATE SET n=excluded.n,last=excluded.last,exp=excluded.exp').bind(key,sn.kind==='mp4'?2:1,Date.now(),Date.now()+300000).run(),RL_TIMEOUT_MS); }
   catch { throw new ResourceError(503,RL_BUSY.msg); }
 }
 function parseMergeRange(value) {
@@ -2806,7 +2851,7 @@ async function handleYt1080FileUnchecked(request, env) {
     const upHeaders = {...baseHeaders};
     if (range) upHeaders.Range = range;
     const ifRange = request.headers.get('If-Range');
-    if (ifRange && ifRange.length <= 512) upHeaders['If-Range'] = ifRange;
+    if (upHeaders.Range && ifRange && ifRange.length <= 512) upHeaders['If-Range'] = ifRange;
     const resp = await mergeFileFetch(request, env, fileUrl, {headers:upHeaders,signal:request.signal});
     if (!resp.ok) return mergePassthrough(resp);
     const upType = resp.headers.get('content-type') || '';
@@ -3298,10 +3343,6 @@ function plPreviewResponse() {
   const msg = '预览环境不提供解析，请到正式站使用';
   return plJson({ ok: false, code: -1, error: msg, msg }, 403);
 }
-function plWithTimeout(p, ms) {
-  let t;
-  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error('timeout')), ms); })]).finally(() => clearTimeout(t));
-}
 function createParseLog(site, opts) {
   opts = opts || {};
   const now = opts.now || (() => Date.now());
@@ -3314,7 +3355,7 @@ function createParseLog(site, opts) {
     if (cache.pending) return cache.pending;
     cache.pending = (async () => {
       try {
-        const r = await plWithTimeout(db.prepare('SELECT type, value FROM blocklist LIMIT 5000').all(), PL_BLOCK_TIMEOUT_MS);
+        const r = await withTimeout(db.prepare('SELECT type, value FROM blocklist LIMIT 5000').all(), PL_BLOCK_TIMEOUT_MS);
         const set = new Set();
         for (const x of (r && r.results) || []) set.add(String(x.type) + ':' + String(x.value));
         cache.set = set;
@@ -3354,11 +3395,11 @@ function createParseLog(site, opts) {
       try {
         const vals = [row.ts, site, row.url, row.ok ? 1 : 0, row.status, row.reason, row.ip, row.country, row.region, row.city, row.device, row.fp, row.ua];
         const meta = row.meta;
-        const legacy = () => plWithTimeout(
+        const legacy = () => withTimeout(
           db.prepare('INSERT INTO parse_log (' + PL_COLS + ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(...vals).run(), PL_WRITE_TIMEOUT_MS);
         if (!meta || !(meta.cover || meta.title || meta.media) || now() - noMetaAt < PL_NOCOL_RETRY_MS) { await legacy(); return; }
         try {
-          await plWithTimeout(
+          await withTimeout(
             db.prepare('INSERT INTO parse_log (' + PL_COLS + ', cover, title, media) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
               .bind(...vals, meta.cover, meta.title, meta.media).run(),
             PL_WRITE_TIMEOUT_MS);
@@ -3463,6 +3504,77 @@ function routeHumanGated(pathname, request, env, ctx) {
 }
 
 // ==== live-chat v1 BEGIN ====
+// BEGIN shared chat range
+// Keep in sync with alljiexi/lib/chat-range.js. Resolve a single range
+// against metadata before get(), including suffixes larger than the file.
+function resolveRange(header, size) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header);
+  if (!match || !size || !(match[1] || match[2])) return null;
+  const offset = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+  const end = match[1] && match[2] ? Math.min(size - 1, Number(match[2])) : size - 1;
+  return offset <= end ? { offset, length: end - offset + 1 } : null;
+}
+
+// Keep Content-Length available to R2 and HTTP without buffering the payload.
+function exactLength(body, length) {
+  if (typeof FixedLengthStream !== 'undefined') return body.pipeThrough(new FixedLengthStream(length));
+  let remaining = length;
+  return body.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      remaining -= chunk.byteLength;
+      if (remaining < 0) throw new RangeError('Oversized body');
+      controller.enqueue(chunk);
+    },
+    flush() { if (remaining) throw new RangeError('Incomplete body'); },
+  }));
+}
+
+async function readChatFile(bucket, key, header) {
+  let obj;
+  try {
+    let range, size;
+    if (header !== null) {
+      const meta = await bucket.head(key);
+      if (!meta) return new Response('文件不存在', { status: 404 });
+      size = meta.size;
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid size');
+      range = resolveRange(header, size);
+      if (!range) return new Response(null, { status: 416, headers: {
+        'Content-Range': 'bytes */' + size, 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, no-store',
+      } });
+    }
+    obj = await bucket.get(key, range ? { range } : undefined);
+    if (!obj) return new Response('文件不存在', { status: 404 });
+    if (!obj.body || !Number.isSafeInteger(obj.size) || obj.size < 0) throw new Error('Invalid object');
+    // R2 can populate obj.range on an ordinary full GET. Only a client Range
+    // request should select the partial-response path in fileResponse().
+    if (!range) return { body: obj.body, size: obj.size, httpMetadata: obj.httpMetadata };
+    if (size !== obj.size || obj.range?.offset !== range.offset || obj.range?.length !== range.length ||
+        range.length > 20 * 1024 * 1024) throw new Error('Unexpected range');
+    // Reject bad in-memory objects up front. Stream R2/gateway bodies with
+    // backpressure, enforcing the range length without a second 20 MiB copy.
+    let body = obj.body;
+    if (typeof body.pipeTo === 'function') {
+      body = exactLength(body, range.length);
+    } else if ((body.byteLength ?? body.size) !== range.length) throw new Error('Incomplete range');
+    return { body, range, size, httpMetadata: obj.httpMetadata };
+  } catch {
+    if (obj?.body?.cancel && !obj.body.locked) obj.body.cancel().catch(() => {});
+    return new Response('附件读取失败', { status: 503, headers: { 'Cache-Control': 'no-store' } });
+  }
+}
+
+function fileResponse(obj, headers) {
+  const { range, size } = obj;
+  if (range) {
+    const { offset, length } = range;
+    headers.set('Content-Range', 'bytes ' + offset + '-' + (offset + length - 1) + '/' + size);
+  }
+  headers.set('Content-Length', String(range ? range.length : size));
+  return new Response(obj.body, { status: range ? 206 : 200, headers });
+}
+// END shared chat range
+
 function createLiveChat(site, opts = {}) {
   const SAFE_SITE = /^[a-z0-9_-]{1,32}$/.test(String(site || '')) ? String(site) : 'other';
   const TYPE_TO_EXT = {
@@ -4043,17 +4155,8 @@ function createLiveChat(site, opts = {}) {
     if (!m || m[1] !== sid || key.includes('..')) return new Response('参数错误', { status: 400 });
     const auth = await authSession(db, sid, token);
     if (!auth.ok || !auth.exists) return new Response('无权访问', { status: 403 });
-    let range = null;
-    const rm = (request.headers.get('Range') || '').match(/^bytes=(\d*)-(\d*)$/);
-    if (rm && (rm[1] || rm[2])) {
-      if (rm[1]) { range = { offset: Number(rm[1]) }; if (rm[2]) range.length = Number(rm[2]) - Number(rm[1]) + 1; }
-      else range = { suffix: Number(rm[2]) };
-      if (range.length !== undefined && !(range.length > 0)) range = null;
-    }
-    let obj;
-    try { obj = await env.FEEDBACK_BUCKET.get(key, range ? { range } : undefined); }
-    catch { range = null; obj = await env.FEEDBACK_BUCKET.get(key); }
-    if (!obj) return new Response('文件不存在', { status: 404 });
+    const obj = await readChatFile(env.FEEDBACK_BUCKET, key, request.headers.get('Range'));
+    if (obj instanceof Response) return obj;
     const type = lcNormType(obj.httpMetadata && obj.httpMetadata.contentType);
     const h = new Headers({
       'Accept-Ranges': 'bytes',
@@ -4069,18 +4172,7 @@ function createLiveChat(site, opts = {}) {
       h.set('Content-Type', 'application/octet-stream');
       h.set('Content-Disposition', 'attachment; filename="file.bin"');
     }
-    let status = 200;
-    if (range && obj.range && obj.size) {
-      const r = obj.range;
-      const start = r.suffix !== undefined ? Math.max(0, obj.size - r.suffix) : (r.offset || 0);
-      const len = r.suffix !== undefined ? obj.size - start : (r.length !== undefined ? r.length : obj.size - start);
-      const end = Math.min(obj.size - 1, start + len - 1);
-      if (start >= obj.size) return new Response('范围无效', { status: 416, headers: { 'Content-Range': 'bytes */' + obj.size } });
-      status = 206;
-      h.set('Content-Range', 'bytes ' + start + '-' + end + '/' + obj.size);
-      h.set('Content-Length', String(end - start + 1));
-    } else if (obj.size) h.set('Content-Length', String(obj.size));
-    return new Response(obj.body, { status, headers: h });
+    return fileResponse(obj, h);
   }
 
   async function handle(request, env, ctx) {
@@ -4145,7 +4237,7 @@ const app = {
     }
 
     if (url.pathname === '/api/stats-all') return handleStatsAll(request, env);
-    if (url.pathname === '/api/parse-quota') return handleParseQuota(request, env);
+    if (url.pathname === '/api/parse-quota') return handleParseQuota(request, env, 'youtube');
     if (url.pathname === '/api/geo-stats') return handleGeoStats(request, env);
     if (url.pathname === '/api/parse-history') return handleParseHistory(request, env);
     if (url.pathname === '/dashboard') return serveAdminPage(request, env, DASHBOARD_HTML);

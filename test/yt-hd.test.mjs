@@ -602,7 +602,7 @@ test('ytdl re-resolves itag in the same request, forwards Range, and ignores a s
         headers: {
           'Content-Type': 'video/mp4',
           'Content-Length': '4',
-          'Content-Range': 'bytes 0-99/1000',
+          'Content-Range': 'bytes 0-3/1000',
         },
       });
     }
@@ -619,7 +619,7 @@ test('ytdl re-resolves itag in the same request, forwards Range, and ignores a s
     );
     assert.equal(res.status, 206);
     assert.equal(res.headers.get('Content-Type'), 'video/mp4');
-    assert.equal(res.headers.get('Content-Range'), 'bytes 0-99/1000');
+    assert.equal(res.headers.get('Content-Range'), 'bytes 0-3/1000');
     assert.equal(res.headers.get('Content-Length'), '4');
     assert.equal(res.headers.get('Access-Control-Allow-Origin'), null); // 无 Origin（同源导航）不回 CORS 头
     assert.equal(res.headers.get('Access-Control-Expose-Headers'), 'Content-Range, Content-Length, ETag, Last-Modified');
@@ -761,7 +761,7 @@ test('ytdl falls back to the parse-time url when re-resolve misses or media is 4
       if (mode === 'both') return new Response('no', { status: 403 });
       return new Response('ftyp', {
         status: 206,
-        headers: { 'Content-Type': 'video/mp4', 'Content-Length': '4', 'Content-Range': 'bytes 0-15/100' },
+        headers: { 'Content-Type': 'video/mp4', 'Content-Length': '4', 'Content-Range': 'bytes 0-3/100' },
       });
     }
     throw new Error('unexpected ' + u);
@@ -773,7 +773,7 @@ test('ytdl falls back to the parse-time url when re-resolve misses or media is 4
       YT_COOKIES: 'LOGIN_INFO=super-secret-session; SAPISID=sap-secret',
     });
     assert.equal(ok.status, 206);
-    assert.equal(ok.headers.get('Content-Range'), 'bytes 0-15/100');
+    assert.equal(ok.headers.get('Content-Range'), 'bytes 0-3/100');
     assert.equal(await ok.text(), 'ftyp');
     assert.ok(calls.some((c) => c.u.includes('/youtubei/v1/player')));
     const fb = calls.filter((c) => c.u === fallback);

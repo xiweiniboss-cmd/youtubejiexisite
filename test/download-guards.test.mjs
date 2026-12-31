@@ -215,3 +215,30 @@ test('HD lookup shares one deadline across player and visitor attempts, includin
   assert.equal(calls.filter(url=>url.includes('/sw.js_data')).length,1);
   assert.equal(Date.now()-now,24000);
 });
+
+test('download: a range error keeps the upstream size and releases the lease', async t => {
+  const d = sqliteD1(), e = env(d);
+  const path = '/api/ytdl?url=' + encodeURIComponent('https://rr1.googlevideo.com/videoplayback?id=one');
+  const download = range => worker.fetch(req(undefined,path,{headers:{Range:range,'If-Range':'"v1"'}}),e);
+  const upstream = t.mock.method(globalThis,'fetch', async () =>
+    new Response('past end', {status:416, headers:{'Content-Range':'bytes */9'}}));
+  const denied = await download('bytes=9-');
+  assert.equal(denied.status,416);
+  assert.equal(denied.headers.get('content-range'),'bytes */9');
+  assert.equal(slots(d),0);
+  upstream.mock.mockImplementation(async ()=>new Response('data',{status:206,headers:{
+    'content-range':'bytes 5-8/9', 'content-encoding':'gzip',
+  }}));
+  assert.equal((await download('bytes=5-8')).status,502);
+  assert.equal(slots(d),0);
+  upstream.mock.mockImplementation(async (_,init)=>{
+    assert.equal(init.headers.Range,'bytes=-4');
+    assert.equal(init.headers['Accept-Encoding'],'identity');
+    assert.equal(init.headers['If-Range'],'"v1"');
+    return new Response('data',{status:206,headers:{'content-range':'bytes 5-8/9'}});
+  });
+  const suffix=await download('bytes=-4');
+  assert.equal(suffix.status,206);
+  assert.equal(await suffix.text(),'data');
+  assert.equal(slots(d),0);
+});
