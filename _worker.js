@@ -859,9 +859,15 @@ async function redfoxPost(path, { apiKey, guardedFetch }, body) {
 
 // ---------- 链接处理 ----------
 function extractYoutubeUrl(text) {
-  if (!text) return null;
-  const m = String(text).match(/https?:\/\/[^\s"'<>]+/i);
-  return m ? m[0].replace(/[.,;!?\]]+$/, '') : null;
+  // Keep the entire authority for host validation. Only split captions after it.
+  const match = String(text || '').match(/https?:\/\/[^\s"'<>/?#]+(?:[/?#][^\s"'<>，。；：？！）、】」』》〉”’…]*)?/i);
+  if (!match) return null;
+  let link = match[0].replace(/[.,;!?\]}>»]+$/, '');
+  if (link.endsWith(')')) {
+    const extra = (link.match(/\)/g) || []).length - (link.match(/\(/g) || []).length;
+    if (extra > 0) link = link.replace(/\)+$/, tail => tail.slice(extra));
+  }
+  return link;
 }
 
 // 提取 video id，支持 watch?v=、youtu.be/、shorts/、embed/、music.youtube.com 等

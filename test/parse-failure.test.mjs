@@ -61,3 +61,23 @@ test('预览部署：解析 / 下载类接口一律 403，不打上游', async (
     assert.equal(calls, 0);
   } finally { globalThis.fetch = orig; }
 });
+
+test('中英文括号和句号不应使 YouTube 视频编号失效', async t => {
+  const canonical = 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (endpoint, init) => {
+    sent.push(JSON.parse(init.body).url);
+    return Response.json({code:2000, data:{resources:[{type:'720p',downloadUrl:'https://r1.googlevideo.com/v.mp4'}]}});
+  });
+  for (const text of ['【' + canonical + '】，点开试试', '(https://youtu.be/jNQXAC9IVRw)']) {
+    const req = new Request('https://youtubejiexisite.pages.dev/api/parse?url=' + encodeURIComponent(text),
+      {headers:{'cf-connecting-ip':'198.51.100.7'}});
+    const d1 = fakeD1(), jobs = [];
+    const r = await worker.fetch(req,{PARSE_DB:d1, FEEDBACK_KV:memKV(), ...permitted, REDFOX_API_KEY:'test'},
+      {waitUntil:p=>jobs.push(p)});
+    await Promise.all(jobs);
+    d1.db.close();
+    assert.equal(r.status,200);
+  }
+  assert.deepEqual(sent,[canonical,canonical]);
+});
